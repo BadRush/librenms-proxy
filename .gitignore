@@ -1,0 +1,9 @@
+/vendor/
+/composer.lock
+/.phpunit.cache/
+/agent/bin/
+/agent/*.db
+/agent/*.db-shm
+/agent/*.db-wal
+.env
+*.log

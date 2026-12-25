@@ -1,0 +1,15 @@
+.git
+.github
+.phpunit.cache
+.env
+.env.*
+!.env.example
+vendor/
+node_modules/
+agent/bin/
+agent/*.db
+agent/*.db-shm
+agent/*.db-wal
+*.log
+docs/
+README.md

@@ -1,0 +1,18 @@
+FROM golang:1.24-alpine AS builder
+
+WORKDIR /src
+COPY agent/go.mod agent/go.sum ./
+RUN go mod download
+COPY agent/ ./
+RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/librenms-proxy-agent ./cmd/librenms-proxy-agent
+
+FROM alpine:3.21
+RUN apk add --no-cache ca-certificates iputils-ping tzdata \
+    && adduser -D -u 10001 proxyagent \
+    && mkdir -p /var/lib/librenms-proxy \
+    && chown proxyagent:proxyagent /var/lib/librenms-proxy
+
+COPY --from=builder /out/librenms-proxy-agent /usr/local/bin/librenms-proxy-agent
+USER proxyagent
+VOLUME ["/var/lib/librenms-proxy"]
+ENTRYPOINT ["/usr/local/bin/librenms-proxy-agent"]

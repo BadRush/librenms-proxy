@@ -1,0 +1,42 @@
+[Unit]
+Description=LibreNMS Lightweight Store-and-Forward Edge Proxy Agent
+Documentation=https://github.com/BadRush/librenms-proxy
+After=network-online.target chronyd.service systemd-timesyncd.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=librenms-proxy
+Group=librenms-proxy
+EnvironmentFile=/etc/librenms-proxy/agent.env
+ExecStart=/usr/local/bin/librenms-proxy-agent \
+    --db /var/lib/librenms-proxy/buffer.db \
+    --retention-days ${LIBRENMS_PROXY_RETENTION_DAYS} \
+    --max-disk-mb ${LIBRENMS_PROXY_MAX_DISK_MB}
+Restart=on-failure
+RestartSec=5s
+TimeoutStopSec=20s
+
+# Least-privilege hardening (CAP_NET_RAW required for non-root ICMP ping)
+NoNewPrivileges=true
+CapabilityBoundingSet=CAP_NET_RAW
+AmbientCapabilities=CAP_NET_RAW
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+ReadWritePaths=/var/lib/librenms-proxy
+LimitNOFILE=65535
+
+# Resource ceiling (adjust for Full Branch vs Micro Branch)
+MemoryMax=256M
+CPUQuota=50%
+
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=librenms-proxy-agent
+
+[Install]
+WantedBy=multi-user.target

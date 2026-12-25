@@ -1,0 +1,34 @@
+name: librenms-proxy-branch
+
+services:
+  librenms-proxy-agent:
+    image: ${LIBRENMS_PROXY_IMAGE:-librenms-proxy-agent:latest}
+    container_name: librenms-proxy-agent
+    restart: unless-stopped
+    # Use host networking or macvlan if polling branch VLANs directly without Docker NAT
+    network_mode: ${LIBRENMS_PROXY_NETWORK_MODE:-bridge}
+    cap_add:
+      - NET_RAW
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      TZ: ${TZ:-Asia/Jakarta}
+      LIBRENMS_PROXY_CENTRAL_URL: ${LIBRENMS_PROXY_CENTRAL_URL:?Set LIBRENMS_PROXY_CENTRAL_URL}
+      LIBRENMS_PROXY_UUID: ${LIBRENMS_PROXY_UUID:?Set LIBRENMS_PROXY_UUID}
+      LIBRENMS_PROXY_TOKEN: ${LIBRENMS_PROXY_TOKEN:?Set LIBRENMS_PROXY_TOKEN}
+      LIBRENMS_PROXY_SIGNING_SECRET: ${LIBRENMS_PROXY_SIGNING_SECRET:?Set LIBRENMS_PROXY_SIGNING_SECRET}
+      LIBRENMS_PROXY_DB: /var/lib/librenms-proxy/buffer.db
+    command:
+      - --retention-days=${LIBRENMS_PROXY_RETENTION_DAYS:-14}
+      - --max-disk-mb=${LIBRENMS_PROXY_MAX_DISK_MB:-1024}
+    volumes:
+      - proxy_buffer:/var/lib/librenms-proxy
+    deploy:
+      resources:
+        limits:
+          memory: ${LIBRENMS_PROXY_MEMORY_LIMIT:-128M}
+          cpus: "${LIBRENMS_PROXY_CPU_LIMIT:-0.5}"
+
+volumes:
+  proxy_buffer:

@@ -1,0 +1,138 @@
+<?php
+
+declare(strict_types=1);
+
+namespace BadRush\Proxy\Models;
+
+use Illuminate\Database\Eloquent\Model;
+use Illuminate\Database\Eloquent\Relations\HasMany;
+use Illuminate\Support\Carbon;
+
+/**
+ * @property int $id
+ * @property string $proxy_uuid
+ * @property string $name
+ * @property string $site_code
+ * @property string $tier
+ * @property string $token_hash
+ * @property string|null $previous_token_hash
+ * @property Carbon|null $token_grace_until
+ * @property string $signing_secret
+ * @property int $last_acked_seq
+ * @property string $last_chain_hash
+ * @property int $manifest_version
+ * @property int $poll_interval_sec
+ * @property int $retention_days
+ * @property int $max_disk_mb
+ * @property string $status
+ * @property bool $alerts_suppressed
+ * @property int $queued_batches
+ * @property int $sqlite_bytes
+ * @property int $last_clock_skew_sec
+ * @property string|null $agent_version
+ * @property Carbon|null $last_heartbeat_at
+ * @property Carbon|null $offline_since
+ */
+class ProxyNode extends Model
+{
+    public const GENESIS_HASH = '0000000000000000000000000000000000000000000000000000000000000000';
+
+    protected $table = 'proxy_nodes';
+
+    protected $fillable = [
+        'proxy_uuid',
+        'name',
+        'site_code',
+        'tier',
+        'token_hash',
+        'previous_token_hash',
+        'token_grace_until',
+        'signing_secret',
+        'last_acked_seq',
+        'last_chain_hash',
+        'manifest_version',
+        'poll_interval_sec',
+        'retention_days',
+        'max_disk_mb',
+        'status',
+        'alerts_suppressed',
+        'queued_batches',
+        'sqlite_bytes',
+        'last_clock_skew_sec',
+        'agent_version',
+        'last_heartbeat_at',
+        'offline_since',
+    ];
+
+    protected $hidden = [
+        'token_hash',
+        'previous_token_hash',
+        'signing_secret',
+    ];
+
+    /**
+     * @return array<string, string>
+     */
+    protected function casts(): array
+    {
+        return [
+            'signing_secret' => 'encrypted',
+            'last_acked_seq' => 'integer',
+            'manifest_version' => 'integer',
+            'poll_interval_sec' => 'integer',
+            'retention_days' => 'integer',
+            'max_disk_mb' => 'integer',
+            'alerts_suppressed' => 'boolean',
+            'queued_batches' => 'integer',
+            'sqlite_bytes' => 'integer',
+            'last_clock_skew_sec' => 'integer',
+            'token_grace_until' => 'datetime',
+            'last_heartbeat_at' => 'datetime',
+            'offline_since' => 'datetime',
+        ];
+    }
+
+    /**
+     * @return HasMany<ProxyDeviceMap, $this>
+     */
+    public function deviceMaps(): HasMany
+    {
+        return $this->hasMany(ProxyDeviceMap::class, 'proxy_node_id');
+    }
+
+    /**
+     * @return HasMany<ProxyIngestBatch, $this>
+     */
+    public function batches(): HasMany
+    {
+        return $this->hasMany(ProxyIngestBatch::class, 'proxy_node_id');
+    }
+
+    /**
+     * @return HasMany<ProxyOfflineEvent, $this>
+     */
+    public function offlineEvents(): HasMany
+    {
+        return $this->hasMany(ProxyOfflineEvent::class, 'proxy_node_id');
+    }
+
+    public function verifyBearerToken(string $plainToken): bool
+    {
+        $hash = hash('sha256', $plainToken);
+
+        if (hash_equals($this->token_hash, $hash)) {
+            return true;
+        }
+
+        if (
+            $this->previous_token_hash !== null
+            && $this->token_grace_until !== null
+            && now()->lessThanOrEqualTo($this->token_grace_until)
+            && hash_equals($this->previous_token_hash, $hash)
+        ) {
+            return true;
+        }
+
+        return false;
+    }
+}
