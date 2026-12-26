@@ -29,10 +29,20 @@ type Client struct {
 	AgentVersion       string
 	UseGzip            bool
 	ReconnectJitterMax time.Duration
+	RateLimitJitterMax time.Duration
+	OnRateLimited      func()
+	OnQuarantined      func(seq uint64, reason string)
 	HTTP               *http.Client
 	Queue              *storage.Queue
 
 	wasOffline bool
+}
+
+type pushOutcome struct {
+	ackedSeq   uint64
+	clearDisc  bool
+	retryAfter time.Duration
+	quarantine string
 }
 
 type DiscoveryPollResponse struct {
@@ -86,6 +96,7 @@ func NewClient(baseURL, proxyUUID, bearerToken, version string, queue *storage.Q
 		AgentVersion:       version,
 		UseGzip:            true,
 		ReconnectJitterMax: 60 * time.Second,
+		RateLimitJitterMax: 5 * time.Second,
 		HTTP: &http.Client{
 			Transport: transport,
 			Timeout:   15 * time.Second,
@@ -228,17 +239,51 @@ func (c *Client) DrainFIFO(ctx context.Context, maxPerPass int) (int, error) {
 		}
 
 		for _, b := range batches {
-			discontinuity, _ := c.Queue.PendingDiscontinuity(ctx)
-			ackedSeq, clearDisc, err := c.pushBatch(ctx, b, discontinuity)
-			if err != nil {
+			var out pushOutcome
+			var pushErr error
+			for attempt := 0; attempt < 4; attempt++ {
+				discontinuity, _ := c.Queue.PendingDiscontinuity(ctx)
+				out, pushErr = c.pushBatch(ctx, b, discontinuity)
+				if pushErr == nil && out.retryAfter > 0 {
+					if c.OnRateLimited != nil {
+						c.OnRateLimited()
+					}
+					wait := out.retryAfter
+					if c.RateLimitJitterMax > 0 {
+						wait += time.Duration(rand.Int64N(int64(c.RateLimitJitterMax)))
+					}
+					select {
+					case <-ctx.Done():
+						return replayed, ctx.Err()
+					case <-time.After(wait):
+					}
+					continue
+				}
+				break
+			}
+			if pushErr != nil {
 				c.wasOffline = true
-				return replayed, err
+				return replayed, pushErr
+			}
+			if out.retryAfter > 0 {
+				return replayed, fmt.Errorf("ingest seq=%d rate limited after retries", b.Seq)
 			}
 			c.wasOffline = false
-			if err := c.Queue.Ack(ctx, ackedSeq); err != nil {
+
+			if out.quarantine != "" {
+				if err := c.Queue.Quarantine(ctx, b.Seq, out.quarantine); err != nil {
+					return replayed, err
+				}
+				if c.OnQuarantined != nil {
+					c.OnQuarantined(b.Seq, out.quarantine)
+				}
+				continue
+			}
+
+			if err := c.Queue.Ack(ctx, out.ackedSeq); err != nil {
 				return replayed, err
 			}
-			if clearDisc {
+			if out.clearDisc {
 				_ = c.Queue.ClearDiscontinuity(ctx)
 			}
 			replayed++
@@ -251,7 +296,7 @@ func (c *Client) DrainFIFO(ctx context.Context, maxPerPass int) (int, error) {
 	return replayed, nil
 }
 
-func (c *Client) pushBatch(ctx context.Context, b storage.Batch, discontinuity *storage.Discontinuity) (uint64, bool, error) {
+func (c *Client) pushBatch(ctx context.Context, b storage.Batch, discontinuity *storage.Discontinuity) (pushOutcome, error) {
 	chainGen, _ := c.Queue.ChainGeneration(ctx)
 
 	bodyMap := map[string]any{
@@ -268,7 +313,7 @@ func (c *Client) pushBatch(ctx context.Context, b storage.Batch, discontinuity *
 
 	envelope, err := json.Marshal(bodyMap)
 	if err != nil {
-		return 0, false, err
+		return pushOutcome{}, err
 	}
 
 	var reqBody []byte = envelope
@@ -276,17 +321,17 @@ func (c *Client) pushBatch(ctx context.Context, b storage.Batch, discontinuity *
 		var buf bytes.Buffer
 		gz := gzip.NewWriter(&buf)
 		if _, err := gz.Write(envelope); err != nil {
-			return 0, false, err
+			return pushOutcome{}, err
 		}
 		if err := gz.Close(); err != nil {
-			return 0, false, err
+			return pushOutcome{}, err
 		}
 		reqBody = buf.Bytes()
 	}
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.BaseURL+"/api/proxy/v1/ingest", bytes.NewReader(reqBody))
 	if err != nil {
-		return 0, false, err
+		return pushOutcome{}, err
 	}
 	c.setCommonHeaders(req)
 	if c.UseGzip {
@@ -299,22 +344,49 @@ func (c *Client) pushBatch(ctx context.Context, b storage.Batch, discontinuity *
 
 	resp, err := c.HTTP.Do(req)
 	if err != nil {
-		return 0, false, err
+		return pushOutcome{}, err
 	}
 	defer resp.Body.Close()
 
 	var ir IngestResponse
 	_ = json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&ir)
 
+	if resp.StatusCode == http.StatusTooManyRequests {
+		retrySec := 5
+		if ra := strings.TrimSpace(resp.Header.Get("Retry-After")); ra != "" {
+			if parsed, pErr := strconv.Atoi(ra); pErr == nil && parsed > 0 {
+				if parsed > 120 {
+					parsed = 120
+				}
+				retrySec = parsed
+			}
+		}
+		return pushOutcome{retryAfter: time.Duration(retrySec) * time.Second}, nil
+	}
+
+	// Permanent unrecoverable batch structure errors -> quarantine instead of deadlocking FIFO
+	if resp.StatusCode == http.StatusRequestEntityTooLarge ||
+		(resp.StatusCode == http.StatusUnprocessableEntity &&
+			(ir.Error == "malformed_payload_json" || ir.Error == "invalid_batch_envelope" || ir.Error == "seq_header_mismatch")) {
+		reason := ir.Error
+		if reason == "" {
+			reason = fmt.Sprintf("http_%d", resp.StatusCode)
+		}
+		return pushOutcome{quarantine: reason}, nil
+	}
+
 	if resp.StatusCode != http.StatusOK {
-		return 0, false, fmt.Errorf("ingest seq=%d HTTP %d (%s)", b.Seq, resp.StatusCode, ir.Error)
+		return pushOutcome{}, fmt.Errorf("ingest seq=%d HTTP %d (%s)", b.Seq, resp.StatusCode, ir.Error)
 	}
 
 	acked := ir.AckedSeq
 	if acked == 0 {
 		acked = b.Seq
 	}
-	return acked, discontinuity != nil || ir.DiscontinuityAcknowledged, nil
+	return pushOutcome{
+		ackedSeq:  acked,
+		clearDisc: discontinuity != nil || ir.DiscontinuityAcknowledged,
+	}, nil
 }
 
 // PollDiscovery checks Central for an outbound reverse SNMP discovery job assigned to this proxy.

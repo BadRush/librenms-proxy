@@ -58,7 +58,9 @@ return [
     | `can:plugin.admin` so proxy provisioning and token viewing require admin.
     */
     'web_middleware' => ['web', 'auth', 'can:plugin.admin'],
+    'show_in_topbar' => (bool) env('LIBRENMS_PROXY_TOPBAR_MENU', true),
     'api_rate_limit_per_minute' => (int) env('LIBRENMS_PROXY_API_RATE_LIMIT', 120),
+    'max_ingest_bytes' => (int) env('LIBRENMS_PROXY_MAX_INGEST_BYTES', 8 * 1024 * 1024),
 
     /*
     |--------------------------------------------------------------------------
@@ -68,4 +70,12 @@ return [
     'rrd_dir' => env('LIBRENMS_PROXY_RRD_DIR'),
     'rrdtool_binary' => env('LIBRENMS_PROXY_RRDTOOL', 'rrdtool'),
     'rrdcached_address' => env('LIBRENMS_PROXY_RRDCACHED', null),
+
+    /*
+    |--------------------------------------------------------------------------
+    | Optional Self-Hosted Agent Binary Mirror (for Air-Gapped Branches)
+    |--------------------------------------------------------------------------
+    */
+    'agent_binary_dir' => env('LIBRENMS_PROXY_AGENT_BINARY_DIR'),
+    'agent_docker_image' => env('LIBRENMS_PROXY_AGENT_IMAGE', 'ghcr.io/badrush/librenms-proxy-agent:latest'),
 ];

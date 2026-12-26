@@ -135,10 +135,18 @@ class ProxyNode extends Model
 
     public function verifyBearerToken(string $plainToken): bool
     {
+        return $this->verifyBearerTokenWithMode($plainToken) !== 'invalid';
+    }
+
+    /**
+     * @return 'current'|'previous'|'invalid'
+     */
+    public function verifyBearerTokenWithMode(string $plainToken): string
+    {
         $hash = hash('sha256', $plainToken);
 
         if (hash_equals($this->token_hash, $hash)) {
-            return true;
+            return 'current';
         }
 
         if (
@@ -147,9 +155,9 @@ class ProxyNode extends Model
             && now()->lessThanOrEqualTo($this->token_grace_until)
             && hash_equals($this->previous_token_hash, $hash)
         ) {
-            return true;
+            return 'previous';
         }
 
-        return false;
+        return 'invalid';
     }
 }

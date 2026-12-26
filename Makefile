@@ -14,7 +14,7 @@ GOCACHE_VOL    ?= librenms_proxy_gocache
 # Copy workspace into native Linux /build inside Docker so vendor/ & Pint run fast
 # even when the host repo resides on an NTFS/FUSE mount (e.g. NTFS/FUSE/network mounts).
 PHP_STAGE_CMD = cp /src/composer.json /src/phpunit.xml /src/phpstan.neon /src/pint.json /build/ && \
-                cp -r /src/config /src/database /src/resources /src/routes /src/src /src/tests /build/
+                cp -r /src/config /src/database /src/deploy /src/resources /src/routes /src/src /src/tests /build/
 
 help: ## Show available setup, verification, and build commands
 	@awk 'BEGIN {FS = ":.*##"; printf "\nUsage:\n  make \033[36m<target>\033[0m\n\nTargets:\n"} /^[a-zA-Z0-9_-]+:.*?##/ { printf "  \033[36m%-20s\033[0m %s\n", $$1, $$2 }' $(MAKEFILE_LIST)
@@ -88,3 +88,6 @@ e2e-wan-cut: ## Simulate live WAN outage between Branch Proxy Agent and Central 
 
 e2e-wan-restore: ## Restore WAN link and watch chronological zero-gap replay
 	docker network connect librenms-proxy-dev_central_net librenms-proxy-e2e-agent
+
+loadtest-replay: ## Run Fase 3 10-branch 24h burst replay (28,800 samples) + live HA failover test
+	sh docker/e2e-loadtest-ha.sh

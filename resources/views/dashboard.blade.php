@@ -26,37 +26,65 @@
             $prov = session('provisioned_proxy');
         @endphp
         <div class="panel panel-warning" style="margin-bottom: 16px;">
-            <div class="panel-heading">
-                <strong>Setup Proxy — {{ $prov['site_code'] }}</strong>
-                <span class="pull-right text-muted">Shown once — save securely</span>
+            <div class="panel-heading clearfix">
+                <strong>Setup Proxy &mdash; {{ $prov['site_code'] }}</strong>
+                <span class="pull-right text-muted">Shown once &mdash; save securely</span>
             </div>
             <div class="panel-body">
-                <ul class="nav nav-pills" style="margin-bottom: 10px;">
-                    <li class="active"><a href="#prov-systemd" data-toggle="tab">Linux VM (systemd)</a></li>
-                    <li><a href="#prov-docker" data-toggle="tab">Docker Compose</a></li>
-                </ul>
-                <div class="tab-content">
+                <div class="clearfix" style="margin-bottom: 10px;">
+                    <ul class="nav nav-pills pull-left">
+                        <li class="active"><a href="#prov-systemd" data-toggle="tab">Linux VM (systemd)</a></li>
+                        <li><a href="#prov-docker" data-toggle="tab">Docker</a></li>
+                    </ul>
+                    <button type="button" class="btn btn-default btn-sm pull-right" id="btn-copy-pnp" onclick="(function(btn){var pre=document.querySelector('#prov-tabs-content .tab-pane.active pre');if(!pre){return;}var txt=pre.innerText;if(navigator.clipboard){navigator.clipboard.writeText(txt);}else{var t=document.createElement('textarea');t.value=txt;document.body.appendChild(t);t.select();document.execCommand('copy');document.body.removeChild(t);}btn.innerText='Copied';setTimeout(function(){btn.innerText='Copy Script';},1500);})(this)">Copy Script</button>
+                </div>
+                <div class="tab-content" id="prov-tabs-content">
                     <div class="tab-pane active" id="prov-systemd">
-<pre style="margin: 0;"># /etc/librenms-proxy/agent.env (chmod 600)
+<pre style="margin: 0;">sudo install -d -m 750 /etc/librenms-proxy
+sudo tee /etc/librenms-proxy/agent.env &gt;/dev/null &lt;&lt;'EOF'
 LIBRENMS_PROXY_CENTRAL_URL={{ $centralUrl }}
 LIBRENMS_PROXY_UUID={{ $prov['proxy_uuid'] }}
 LIBRENMS_PROXY_TOKEN={{ $prov['bearer_token'] }}
 LIBRENMS_PROXY_SIGNING_SECRET={{ $prov['signing_secret'] }}
 LIBRENMS_PROXY_RETENTION_DAYS={{ $prov['retention_days'] }}
 LIBRENMS_PROXY_MAX_DISK_MB={{ $prov['max_disk_mb'] }}
-
-sudo systemctl enable --now librenms-proxy-agent</pre>
+LIBRENMS_PROXY_WORKERS=0
+EOF
+sudo chmod 600 /etc/librenms-proxy/agent.env
+(command -v curl >/dev/null 2>&1 && curl -fsSL {{ $centralUrl }}/api/proxy/v1/install.sh || wget -qO- {{ $centralUrl }}/api/proxy/v1/install.sh) | sudo sh</pre>
                     </div>
                     <div class="tab-pane" id="prov-docker">
-<pre style="margin: 0;"># .env for deploy/docker/compose.branch.yaml
+<pre style="margin: 0;">mkdir -p /opt/librenms-proxy &amp;&amp; cd /opt/librenms-proxy
+cat &gt; .env &lt;&lt;'EOF'
 LIBRENMS_PROXY_CENTRAL_URL={{ $centralUrl }}
 LIBRENMS_PROXY_UUID={{ $prov['proxy_uuid'] }}
 LIBRENMS_PROXY_TOKEN={{ $prov['bearer_token'] }}
 LIBRENMS_PROXY_SIGNING_SECRET={{ $prov['signing_secret'] }}
 LIBRENMS_PROXY_RETENTION_DAYS={{ $prov['retention_days'] }}
 LIBRENMS_PROXY_MAX_DISK_MB={{ $prov['max_disk_mb'] }}
-
-docker compose -f deploy/docker/compose.branch.yaml --env-file .env up -d</pre>
+EOF
+chmod 600 .env
+cat &gt; compose.yaml &lt;&lt;'EOF'
+services:
+  librenms-proxy-agent:
+    image: {{ $agentDockerImage }}
+    container_name: librenms-proxy-agent
+    restart: unless-stopped
+    cap_add: [NET_RAW]
+    read_only: true
+    security_opt: [no-new-privileges:true]
+    env_file: [.env]
+    environment:
+      LIBRENMS_PROXY_DB: /var/lib/librenms-proxy/buffer.db
+    command:
+      - --retention-days=${LIBRENMS_PROXY_RETENTION_DAYS:-14}
+      - --max-disk-mb=${LIBRENMS_PROXY_MAX_DISK_MB:-1024}
+    volumes:
+      - proxy_buffer:/var/lib/librenms-proxy
+volumes:
+  proxy_buffer:
+EOF
+docker compose up -d</pre>
                     </div>
                 </div>
             </div>

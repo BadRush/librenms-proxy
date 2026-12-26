@@ -100,7 +100,8 @@ final class ProxyUiController
             'rrdcachedAddress' => (string) (config('librenms-proxy.rrdcached_address') ?: 'direct rrdtool'),
             'autoPollerGroup' => (bool) config('librenms-proxy.auto_poller_group', true),
             'autoAlertSchedule' => (bool) config('librenms-proxy.auto_alert_schedule', true),
-            'centralUrl' => rtrim((string) config('app.url', 'https://librenms.example.com'), '/'),
+            'centralUrl' => rtrim($request->getSchemeAndHttpHost() ?: (string) config('app.url', 'https://librenms.example.com'), '/'),
+            'agentDockerImage' => (string) config('librenms-proxy.agent_docker_image', 'ghcr.io/badrush/librenms-proxy-agent:latest'),
         ]);
     }
 

@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace BadRush\Proxy;
 
+use BadRush\Proxy\Console\Commands\ProxyHealthCheckCommand;
 use BadRush\Proxy\Console\Commands\ScheduleProxyDiscoveryCommand;
 use BadRush\Proxy\Console\Commands\SweepStaleProxiesCommand;
 use BadRush\Proxy\Hooks\DeviceOverview;
@@ -24,6 +25,7 @@ use Illuminate\Console\Scheduling\Schedule;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\RateLimiter;
+use Illuminate\Support\Facades\View;
 use Illuminate\Support\ServiceProvider;
 use LibreNMS\Interfaces\Plugins\Hooks\DeviceOverviewHook;
 use LibreNMS\Interfaces\Plugins\Hooks\MenuEntryHook;
@@ -82,6 +84,11 @@ final class ProxyServiceProvider extends ServiceProvider
 
         $this->loadMigrationsFrom(__DIR__.'/../database/migrations');
         $this->loadViewsFrom(__DIR__.'/../resources/views', self::PLUGIN_NAME);
+        if (config('librenms-proxy.show_in_topbar', true)) {
+            // Appended as low-priority fallback for LibreNMS `@includeIf('menu.custom')`
+            // so any admin-created `/opt/librenms/resources/views/menu/custom.blade.php` always takes precedence.
+            View::addLocation(__DIR__.'/../resources/views/topbar');
+        }
         $this->loadRoutesFrom(__DIR__.'/../routes/api.php');
         $this->loadRoutesFrom(__DIR__.'/../routes/web.php');
 
@@ -89,6 +96,7 @@ final class ProxyServiceProvider extends ServiceProvider
             $this->commands([
                 SweepStaleProxiesCommand::class,
                 ScheduleProxyDiscoveryCommand::class,
+                ProxyHealthCheckCommand::class,
             ]);
         }
 

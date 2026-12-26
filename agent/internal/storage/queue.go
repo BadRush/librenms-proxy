@@ -100,6 +100,15 @@ func (q *Queue) migrate() error {
 	);
 
 	CREATE INDEX IF NOT EXISTS idx_queued_batches_collected ON queued_batches(collected_at);
+
+	CREATE TABLE IF NOT EXISTS quarantine_batches (
+		seq INTEGER PRIMARY KEY,
+		collected_at INTEGER NOT NULL,
+		chain_hash TEXT NOT NULL,
+		payload_raw TEXT NOT NULL,
+		reason TEXT NOT NULL,
+		quarantined_at INTEGER NOT NULL
+	);
 	`
 	if _, err := q.db.Exec(schema); err != nil {
 		return fmt.Errorf("migrate sqlite schema: %w", err)
@@ -347,6 +356,61 @@ func (q *Queue) PruneOldest(ctx context.Context, n int) (int64, error) {
 	_, _ = q.db.ExecContext(ctx, `PRAGMA wal_checkpoint(TRUNCATE)`)
 
 	return cnt, err
+}
+
+// QuarantineCount returns the number of permanently rejected batches moved to quarantine.
+func (q *Queue) QuarantineCount(ctx context.Context) (int64, error) {
+	var cnt int64
+	err := q.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM quarantine_batches`).Scan(&cnt)
+	return cnt, err
+}
+
+// Quarantine moves a permanently rejected batch out of the active FIFO queue so
+// subsequent healthy batches are never deadlocked, and records an auditable discontinuity.
+func (q *Queue) Quarantine(ctx context.Context, seq uint64, reason string) error {
+	tx, err := q.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var collectedAt int64
+	var chainHash, payloadRaw string
+	err = tx.QueryRowContext(
+		ctx,
+		`SELECT collected_at, chain_hash, payload_raw FROM queued_batches WHERE seq = ?`,
+		seq,
+	).Scan(&collectedAt, &chainHash, &payloadRaw)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+
+	if _, err := tx.ExecContext(
+		ctx,
+		`INSERT OR REPLACE INTO quarantine_batches (seq, collected_at, chain_hash, payload_raw, reason, quarantined_at) VALUES (?, ?, ?, ?, ?, ?)`,
+		seq, collectedAt, chainHash, payloadRaw, reason, time.Now().Unix(),
+	); err != nil {
+		return err
+	}
+
+	if _, err := tx.ExecContext(ctx, `DELETE FROM queued_batches WHERE seq = ?`, seq); err != nil {
+		return err
+	}
+
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE proxy_state
+		SET pruned_from_seq = CASE WHEN pruned_from_seq = 0 OR ? < pruned_from_seq THEN ? ELSE pruned_from_seq END,
+		    pruned_to_seq = CASE WHEN ? > pruned_to_seq THEN ? ELSE pruned_to_seq END,
+		    pruned_count = pruned_count + 1
+		WHERE id = 1
+	`, seq, seq, seq, seq); err != nil {
+		return err
+	}
+
+	return tx.Commit()
 }
 
 func (q *Queue) enforceRetention(ctx context.Context) error {

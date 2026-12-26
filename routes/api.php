@@ -4,8 +4,19 @@ declare(strict_types=1);
 
 use BadRush\Proxy\Http\Controllers\DiscoveryRelayController;
 use BadRush\Proxy\Http\Controllers\ProxyApiController;
+use BadRush\Proxy\Http\Controllers\ProxyInstallerController;
 use BadRush\Proxy\Http\Middleware\AuthenticateProxy;
 use Illuminate\Support\Facades\Route;
+
+// Public read-only Plug-and-Play installer script & optional Central binary mirror
+Route::prefix('api/proxy/v1')
+    ->middleware(['throttle:librenms-proxy-api'])
+    ->group(function (): void {
+        Route::get('/install.sh', [ProxyInstallerController::class, 'installScript'])->name('librenms-proxy.api.install-script');
+        Route::get('/agent-binary/{artifact}', [ProxyInstallerController::class, 'agentBinary'])
+            ->where('artifact', '(amd64|arm64)(\.sha256)?')
+            ->name('librenms-proxy.api.agent-binary');
+    });
 
 Route::prefix('api/proxy/v1')
     ->middleware(['throttle:librenms-proxy-api', AuthenticateProxy::class])

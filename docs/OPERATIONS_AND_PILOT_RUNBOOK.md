@@ -58,38 +58,16 @@ php artisan optimize:clear
 - **Sinkronisasi Waktu (NTP/Chrony):** Pastikan `chronyc tracking` atau `timedatectl status` menunjukkan `System clock synchronized: yes` dan offset `< 1s` (NTP Clock-Skew Guard akan memberi warning di `> 5s` dan menolak ingest di `> 60s`).
 - **Konektivitas:** Cukup akses **outbound HTTPS TCP `443`** ke URL LibreNMS Central + akses lokal LAN ICMP & SNMP UDP `161` ke perangkat branch. Tidak perlu port masuk (*inbound*) atau port forwarding.
 
-### Opsi A — Bare-Metal / VM Linux (`systemd`, Rekomendasi Branch Besar & Mini-PC)
+### Opsi A — Bare-Metal / VM Linux (`systemd`, Plug-and-Play 1-Paste dari UI)
 
-```bash
-# 1. Buat user unprivileged & direktori state
-sudo useradd --system --no-create-home --shell /usr/sbin/nologin librenms-proxy
-sudo mkdir -p /etc/librenms-proxy /var/lib/librenms-proxy
-sudo chown librenms-proxy:librenms-proxy /var/lib/librenms-proxy
+Buka **Plugins → Proxies → + Add Proxy**, lalu klik **Copy Script** pada tab **Linux VM (systemd)** dan paste langsung ke terminal VPS cabang. Script otomatis:
+1. Menulis `/etc/librenms-proxy/agent.env` (`chmod 600`, tanpa secret di argumen CLI `ps aux`).
+2. Menjalankan `curl -fsSL https://<central>/api/proxy/v1/install.sh | sudo sh` yang otomatis mendeteksi `amd64`/`arm64`, mengunduh binary (Central mirror → GitHub Releases) + verifikasi `SHA256SUMS`, membuat user non-root `librenms-proxy`, memasang unit `systemd` hardened, dan menyalakan service.
+3. **Idempotent Upgrade:** Jalankan ulang `curl -fsSL https://<central>/api/proxy/v1/install.sh | sudo sh` untuk upgrade binary & restart service tanpa menghapus buffer SQLite WAL (`/var/lib/librenms-proxy/buffer.db`).
 
-# 2. Pasang static binary (pilih amd64 atau arm64 sesuai arsitektur)
-sudo install -m 0755 librenms-proxy-agent-linux-amd64 /usr/local/bin/librenms-proxy-agent
+### Opsi B — Docker Container (Self-Contained 1-Paste dari UI)
 
-# 3. Salin env & isi kredensial dari hasil provisioning UI LibreNMS Central
-sudo cp deploy/systemd/librenms-proxy-agent.env.example /etc/librenms-proxy/agent.env
-sudo chmod 600 /etc/librenms-proxy/agent.env
-sudo chown root:librenms-proxy /etc/librenms-proxy/agent.env
-sudo nano /etc/librenms-proxy/agent.env
-
-# 4. Pasang & aktifkan unit systemd hardened
-sudo cp deploy/systemd/librenms-proxy-agent.service /etc/systemd/system/
-sudo systemctl daemon-reload
-sudo systemctl enable --now librenms-proxy-agent
-sudo journalctl -u librenms-proxy-agent -f
-```
-
-### Opsi B — Docker Container (Rekomendasi Branch Mikro / Edge Container Host)
-
-```bash
-cp deploy/systemd/librenms-proxy-agent.env.example .env
-# Edit .env sesuai hasil provisioning Central UI
-docker compose -f deploy/docker/compose.branch.yaml --env-file .env up -d
-docker compose -f deploy/docker/compose.branch.yaml logs -f
-```
+Pilih tab **Docker** pada panel **Setup Proxy** setelah klik **+ Add Proxy**, lalu klik **Copy Script** dan paste langsung ke terminal VPS cabang (tidak perlu clone repo; otomatis membuat `.env` `chmod 600`, `compose.yaml` non-root `read_only`, dan menjalankan `docker compose up -d`).
 
 ---
 
@@ -111,21 +89,32 @@ Sebelum masuk produksi penuh, jalankan checklist pilot ini pada **1 Branch Besar
 
 ## 4. Prosedur Operasional Harian & Incident Response
 
-### 4.1 Rotasi Bearer Token Tanpa Downtime
-1. Buka UI LibreNMS Central → **Plugins → Edge Proxies** → pilih Branch Proxy → klik **Rotate Token** (grace window default 24 jam).
-2. Salin token baru (ditampilkan sekali).
+### 4.1 Rotasi Key Tanpa Downtime (`Rotate Key`)
+1. Buka Topbar LibreNMS Central → **Proxies** → tab **Proxies** → klik **Rotate Key** (grace window default 24 jam).
+2. Salin key baru (ditampilkan sekali).
 3. Update `LIBRENMS_PROXY_TOKEN` di `/etc/librenms-proxy/agent.env` (atau `.env` Docker) pada branch, lalu `systemctl restart librenms-proxy-agent`.
-4. Verifikasi heartbeat baru masuk di dashboard Central dengan `status = online`.
+4. Begitu agent berhasil check-in pertama kali dengan key baru, Central **otomatis mencabut key lama** dan mencatat audit event `token_rotation_completed`.
 
-### 4.2 Troubleshooting Cepat
+### 4.2 Health Check Central & Observability Agent (Prometheus)
+- **Central Diagnostics CLI:**
+  ```bash
+  sudo -u librenms php /opt/librenms/artisan librenms-proxy:health
+  sudo -u librenms php /opt/librenms/artisan librenms-proxy:health --json
+  ```
+- **Agent Local Metrics & Health (Opsional):** Tambahkan `LIBRENMS_PROXY_METRICS_ADDR=127.0.0.1:9199` pada `agent.env` (atau `--metrics-addr 127.0.0.1:9199`) untuk mengaktifkan `GET /healthz` (JSON) dan `GET /metrics` (Prometheus exposition format: `librenms_proxy_queued_batches`, `librenms_proxy_quarantined_batches`, `librenms_proxy_sqlite_bytes`, `librenms_proxy_synced_cycles_total`, `librenms_proxy_rate_limited_total`, `librenms_proxy_wan_errors_total`).
+
+### 4.3 Playbook Troubleshooting NOC
 
 | Gejala | Penyebab Umum | Langkah Penanganan |
 | :--- | :--- | :--- |
-| `422 clock_skew_exceeded` | NTP/Chrony di branch tidak sinkron (`> 60s`). | Jalankan `chronyc makestep` & periksa server NTP lokal branch; ingest akan otomatis lanjut begitu skew `<= 60s`. |
-| `401 invalid_signature` | `signing_secret` di agent tidak cocok dengan Central, atau `APP_KEY` Central berubah. | Verifikasi `LIBRENMS_PROXY_SIGNING_SECRET` di branch; jangan pernah mengubah `APP_KEY` Central tanpa re-encrypt tabel `proxy_nodes`. |
-| `409 out_of_order` | Buffer lokal ter-prune (`> 14 hari` offline) atau DB SQLite lokal terhapus. | Gunakan fitur **Reset Chain / Re-provision** (Fase 1) setelah memverifikasi audit event gap. |
-| Grafik RRD masih `NaN` setelah replay | Poller native LibreNMS ternyata masih mem-poll device tersebut (`poller_group` salah). | Pastikan `devices.poller_group = 99` dan tidak ada worker native di grup 99. |
-| `ping` gagal dengan `Operation not permitted` | Container/systemd tidak memiliki `CAP_NET_RAW`. | Pastikan `cap_add: [NET_RAW]` pada Docker atau `AmbientCapabilities=CAP_NET_RAW` pada unit systemd. |
+| Badge merah **WAN Down (Muted)** | Heartbeat branch terputus `> heartbeat_timeout_seconds`. | Cek link ISP/WAN cabang. Alert device anak otomatis di-mute via native `alert_schedule` (1 alert saja). Begitu WAN pulih, agent otomatis replay FIFO & menutup maintenance window. |
+| `Time Drift` (`422 clock_skew_exceeded`) | NTP/Chrony di branch tidak sinkron (`> 60s`). | Jalankan `chronyc makestep` & periksa server NTP lokal branch; ingest otomatis lanjut begitu drift `<= 60s`. |
+| `401 invalid_signature` | `signing_secret` di agent tidak cocok dengan Central, atau `APP_KEY` Central berubah. | Verifikasi `LIBRENMS_PROXY_SIGNING_SECRET` di branch; jangan mengubah `APP_KEY` Central tanpa re-encrypt `proxy_nodes`. |
+| `409 out_of_order` / ganti hardware VPS | Buffer lokal terhapus atau pindah ke VPS baru. | Klik **Re-sync** pada tab **Proxies** (`chain_generation++`, `last_acked_seq=0`). Agent otomatis mendeteksi generasi baru saat check-in berikutnya. |
+| `429 rate_limited` saat burst recovery | Banyak batch offline di-replay bersamaan melebihi `LIBRENMS_PROXY_API_RATE_LIMIT`. | Agent v0.4.0 otomatis menghormati header `Retry-After` + jitter. Untuk cabang sangat besar, naikkan `LIBRENMS_PROXY_API_RATE_LIMIT` dan aktifkan `LIBRENMS_PROXY_INGEST_MODE=queue`. |
+| `422` / `413` payload korup atau terlalu besar | Batch melebihi batas `LIBRENMS_PROXY_MAX_INGEST_BYTES` (`8 MiB`) atau payload rusak. | Agent v0.4.0 otomatis memindahkan batch tersebut ke tabel SQLite `quarantine_batches` dan melanjutkan `seq` berikutnya via signed discontinuity checkpoint agar antrean tidak macet. |
+| Grafik RRD masih `NaN` setelah replay | Poller native LibreNMS ternyata ikut mem-poll `poller_group` milik Proxy. | Pastikan setiap `Proxy: <Branch>` memiliki `poller_group_id` terisolasi yang tidak di-poll oleh worker native. |
+| `ping` gagal (`Operation not permitted`) | Container/systemd tidak memiliki `CAP_NET_RAW`. | Pastikan `cap_add: [NET_RAW]` pada Docker atau `AmbientCapabilities=CAP_NET_RAW` pada unit systemd. |
 
 ---
 

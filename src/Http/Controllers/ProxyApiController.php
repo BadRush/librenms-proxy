@@ -114,7 +114,11 @@ final class ProxyApiController
             ], 422);
         }
 
-        $envelope = $this->decodeEnvelope($request);
+        $decodedResult = $this->decodeEnvelope($request);
+        if ($decodedResult['error'] === 'payload_too_large') {
+            return response()->json(['error' => 'payload_too_large'], 413);
+        }
+        $envelope = $decodedResult['data'];
         if ($envelope === null) {
             return response()->json(['error' => 'invalid_batch_envelope'], 422);
         }
@@ -275,32 +279,81 @@ final class ProxyApiController
     }
 
     /**
-     * Decode standard JSON or `Content-Encoding: gzip` compressed JSON request bodies.
+     * Decode standard JSON or `Content-Encoding: gzip` compressed JSON request bodies
+     * with strict bounded streaming inflation to prevent gzip-bomb OOM attacks.
      *
-     * @return array<string, mixed>|null
+     * @return array{data: array<string, mixed>|null, error: 'payload_too_large'|'invalid'|null}
      */
-    private function decodeEnvelope(Request $request): ?array
+    private function decodeEnvelope(Request $request): array
     {
+        $maxBytes = max(65536, (int) config('librenms-proxy.max_ingest_bytes', 8 * 1024 * 1024));
+        $raw = (string) $request->getContent();
+
+        if (strlen($raw) > $maxBytes) {
+            return ['data' => null, 'error' => 'payload_too_large'];
+        }
+
         $encoding = strtolower((string) $request->header('Content-Encoding', ''));
         if ($encoding === 'gzip') {
-            $raw = $request->getContent();
             if ($raw === '') {
-                return null;
+                return ['data' => null, 'error' => 'invalid'];
             }
 
-            $decompressed = @gzdecode($raw);
+            $decompressed = $this->boundedGzipInflate($raw, $maxBytes);
             if ($decompressed === false) {
-                return null;
+                return ['data' => null, 'error' => 'invalid'];
+            }
+            if ($decompressed === null) {
+                return ['data' => null, 'error' => 'payload_too_large'];
             }
 
             $decoded = json_decode($decompressed, true);
 
-            return is_array($decoded) ? $decoded : null;
+            return is_array($decoded)
+                ? ['data' => $decoded, 'error' => null]
+                : ['data' => null, 'error' => 'invalid'];
         }
 
         $all = $request->all();
 
-        return $all !== [] ? $all : null;
+        return $all !== []
+            ? ['data' => $all, 'error' => null]
+            : ['data' => null, 'error' => 'invalid'];
+    }
+
+    /**
+     * Stream-inflate a gzip payload with an absolute output byte cap (anti gzip-bomb).
+     * Returns string on success, null if limit exceeded, or false on corrupt gzip stream.
+     */
+    private function boundedGzipInflate(string $compressed, int $maxBytes): string|false|null
+    {
+        $ctx = @inflate_init(ZLIB_ENCODING_GZIP);
+        if ($ctx === false) {
+            return false;
+        }
+
+        $output = '';
+        $offset = 0;
+        $len = strlen($compressed);
+        $chunkSize = 16384;
+
+        while ($offset < $len) {
+            $chunk = substr($compressed, $offset, $chunkSize);
+            $offset += strlen($chunk);
+            $flush = $offset >= $len ? ZLIB_FINISH : ZLIB_NO_FLUSH;
+
+            $part = @inflate_add($ctx, $chunk, $flush);
+            if ($part === false) {
+                return false;
+            }
+
+            $output .= $part;
+            if (strlen($output) > $maxBytes) {
+                return null;
+            }
+        }
+
+        return $output;
     }
 
     private function resolveNode(Request $request): ProxyNode

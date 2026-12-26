@@ -10,13 +10,14 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/BadRush/librenms-proxy/agent/internal/metrics"
 	"github.com/BadRush/librenms-proxy/agent/internal/poller"
 	"github.com/BadRush/librenms-proxy/agent/internal/relay"
 	"github.com/BadRush/librenms-proxy/agent/internal/storage"
 	proxysync "github.com/BadRush/librenms-proxy/agent/internal/sync"
 )
 
-const agentVersion = "0.3.0"
+const agentVersion = "0.4.0"
 
 func main() {
 	centralURL := flag.String("central-url", envOrDefault("LIBRENMS_PROXY_CENTRAL_URL", "https://librenms.local"), "Central LibreNMS HTTPS URL")
@@ -27,6 +28,7 @@ func main() {
 	retentionDays := flag.Int("retention-days", 14, "Offline local buffer retention in days")
 	maxDiskMB := flag.Int("max-disk-mb", 2048, "Maximum local buffer disk usage in MB")
 	workers := flag.Int("workers", 0, "Concurrent poll workers (0 = auto: 8 micro / 32 full)")
+	metricsAddr := flag.String("metrics-addr", envOrDefault("LIBRENMS_PROXY_METRICS_ADDR", ""), "Optional local HTTP bind for /metrics & /healthz (e.g. 127.0.0.1:9199)")
 	flag.Parse()
 
 	if *proxyUUID == "" || *bearerToken == "" || *signingSecret == "" {
@@ -39,13 +41,28 @@ func main() {
 	}
 	defer q.Close()
 
+	stats := metrics.NewStats()
 	client := proxysync.NewClient(*centralURL, *proxyUUID, *bearerToken, agentVersion, q)
 	client.SigningSecret = *signingSecret
+	client.OnRateLimited = func() { stats.RateLimited.Add(1) }
+	client.OnQuarantined = func(seq uint64, reason string) {
+		stats.Quarantined.Add(1)
+		log.Printf("WARNING: quarantined permanently invalid batch seq=%d (%s)", seq, reason)
+	}
 	collector := poller.NewEdgeCollectorWithWorkers(3*time.Second, *workers)
 	discoveryExec := relay.NewExecutor(8 * time.Second)
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
+
+	if *metricsAddr != "" {
+		go func() {
+			log.Printf("local observability server listening on http://%s (/metrics, /healthz)", *metricsAddr)
+			if sErr := metrics.Serve(ctx, *metricsAddr, *proxyUUID, agentVersion, q, stats); sErr != nil {
+				log.Printf("metrics server stopped: %v", sErr)
+			}
+		}()
+	}
 
 	log.Printf("librenms-proxy-agent v%s started (uuid=%s, db=%s)", agentVersion, *proxyUUID, *dbPath)
 
@@ -93,6 +110,7 @@ func main() {
 			}
 			log.Printf("completed discovery job #%d (%s): %d ports, %d cpus, %d mempools, %d sensors (manifest v%d)",
 				job.JobID, res.Status, len(res.Ports), len(res.Processors), len(res.Mempools), len(res.Sensors), newVer)
+			stats.DiscoveryJobs.Add(1)
 			if m, _, mErr := client.RefreshManifest(ctx); mErr == nil && m != nil {
 				manifest = m
 			}
@@ -114,6 +132,7 @@ func main() {
 		case <-heartbeatTicker.C:
 			hb, err := client.Heartbeat(ctx)
 			if err != nil {
+				stats.WANErrors.Add(1)
 				log.Printf("check-in failed (WAN offline?): %v", err)
 				continue
 			}
@@ -135,8 +154,11 @@ func main() {
 				}
 			}
 			if replayed, dErr := client.DrainFIFO(ctx, 50); dErr != nil {
+				stats.WANErrors.Add(1)
 				log.Printf("sync paused after %d cycles: %v", replayed, dErr)
 			} else if replayed > 0 {
+				stats.SyncedCycles.Add(uint64(replayed))
+				stats.LastSyncEpoch.Store(time.Now().Unix())
 				log.Printf("synced %d buffered cycles to Central", replayed)
 			}
 
@@ -160,11 +182,15 @@ func main() {
 				log.Printf("local WAL enqueue error: %v", err)
 				continue
 			}
+			stats.PollCycles.Add(1)
 			log.Printf("buffered local poll seq=%d (%d devices)", queued.Seq, len(batchPayload.Samples))
 
 			if replayed, dErr := client.DrainFIFO(ctx, 50); dErr != nil {
+				stats.WANErrors.Add(1)
 				log.Printf("central unreachable; cycle seq=%d safely stored locally (%v)", queued.Seq, dErr)
 			} else if replayed > 0 {
+				stats.SyncedCycles.Add(uint64(replayed))
+				stats.LastSyncEpoch.Store(time.Now().Unix())
 				log.Printf("synced %d cycles to Central (latest seq=%d)", replayed, queued.Seq)
 			}
 		}
