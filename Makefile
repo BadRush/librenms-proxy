@@ -1,6 +1,6 @@
 .PHONY: help build-php-image composer-install test-php analyse lint format \
         test-go vet-go build-agent build-agent-image verify-compose verify-all \
-        dev-up dev-down dev-logs
+        dev-up dev-down dev-logs e2e-up e2e-down e2e-wan-cut e2e-wan-restore
 
 PHP_IMAGE      ?= librenms-proxy-php:8.4
 GO_IMAGE       ?= golang:1.24-alpine
@@ -75,3 +75,16 @@ dev-down: ## Stop local dev stack
 
 dev-logs: ## Tail LibreNMS Central logs from dev stack
 	docker compose -f docker/compose.yaml logs -f librenms
+
+e2e-up: ## Boot full Live E2E stack (LibreNMS 26.11 + plugin + simulated NAT branch + Go agent)
+	docker compose -f docker/compose.yaml up -d db redis rrdcached librenms branch-device-a
+	sh docker/e2e-bootstrap.sh
+
+e2e-down: ## Tear down Live E2E stack
+	docker compose -f docker/compose.yaml --profile edge down
+
+e2e-wan-cut: ## Simulate live WAN outage between Branch Proxy Agent and Central LibreNMS
+	docker network disconnect librenms-proxy-dev_central_net librenms-proxy-e2e-agent
+
+e2e-wan-restore: ## Restore WAN link and watch chronological zero-gap replay
+	docker network connect librenms-proxy-dev_central_net librenms-proxy-e2e-agent

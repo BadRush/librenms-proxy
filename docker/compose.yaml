@@ -1,8 +1,20 @@
 name: librenms-proxy-dev
 
+networks:
+  central_net:
+    driver: bridge
+  branch_lan:
+    driver: bridge
+    internal: true
+    ipam:
+      config:
+        - subnet: 172.30.10.0/24
+
 services:
   db:
     image: mariadb:11.4
+    networks:
+      - central_net
     command:
       - mariadbd
       - --innodb-file-per-table=1
@@ -25,6 +37,8 @@ services:
 
   redis:
     image: redis:7-alpine
+    networks:
+      - central_net
     environment:
       TZ: Asia/Jakarta
     healthcheck:
@@ -35,6 +49,8 @@ services:
 
   rrdcached:
     image: crazymax/rrdcached:latest
+    networks:
+      - central_net
     environment:
       TZ: Asia/Jakarta
       LOG_LEVEL: LOG_INFO
@@ -50,7 +66,10 @@ services:
 
   librenms:
     image: librenms/librenms:26.11.0
+    container_name: librenms-proxy-e2e-central
     hostname: librenms
+    networks:
+      - central_net
     security_opt:
       - label:disable
     depends_on:
@@ -74,6 +93,11 @@ services:
       REDIS_HOST: redis
       RRDCACHED: rrdcached:42217
       MEMORY_LIMIT: 512M
+      LIBRENMS_PROXY_RRD_DIR: /data/rrd
+      LIBRENMS_PROXY_RRDCACHED: rrdcached:42217
+      LIBRENMS_PROXY_AUTO_POLLER_GROUP: "true"
+      LIBRENMS_PROXY_AUTO_ALERT_SCHEDULE: "true"
+      LIBRENMS_PROXY_HEARTBEAT_TIMEOUT: "90"
     volumes:
       - librenms_data:/data
       - rrd_data:/data/rrd
@@ -82,14 +106,34 @@ services:
       test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8000/up || curl -fsS -o /dev/null http://127.0.0.1:8000/login || exit 1"]
       interval: 10s
       timeout: 5s
-      retries: 20
+      retries: 25
 
+  # Simulated branch router behind NAT/isolated LAN (unreachable directly from Central!)
+  branch-device-a:
+    image: alpine:latest
+    container_name: librenms-proxy-e2e-branch-rtr01
+    hostname: br-bdg-rtr01
+    networks:
+      branch_lan:
+        ipv4_address: 172.30.10.10
+    command: ["sh", "-c", "sleep infinity"]
+
+  # Live Branch Proxy Agent (runs prebuilt static Go binary, connects WAN + isolated Branch LAN)
   edge-agent:
-    build:
-      context: ..
-      dockerfile: docker/Dockerfile.agent
+    image: alpine:latest
+    container_name: librenms-proxy-e2e-agent
+    security_opt:
+      - label:disable
     cap_add:
       - NET_RAW
+    networks:
+      - central_net
+      - branch_lan
+    depends_on:
+      librenms:
+        condition: service_healthy
+      branch-device-a:
+        condition: service_started
     environment:
       TZ: Asia/Jakarta
       LIBRENMS_PROXY_CENTRAL_URL: http://librenms:8000
@@ -99,6 +143,12 @@ services:
       LIBRENMS_PROXY_DB: /var/lib/librenms-proxy/buffer.db
     volumes:
       - agent_buffer:/var/lib/librenms-proxy
+      - ../agent/bin/librenms-proxy-agent-linux-amd64:/usr/local/bin/librenms-proxy-agent:ro
+    command:
+      - /usr/local/bin/librenms-proxy-agent
+      - --db=/var/lib/librenms-proxy/buffer.db
+      - --retention-days=14
+      - --max-disk-mb=512
     profiles:
       - edge
 
