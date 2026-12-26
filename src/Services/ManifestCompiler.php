@@ -142,6 +142,8 @@ final class ManifestCompiler
                     }
                 }
 
+                $rawCredentials = is_array($profile['credentials'] ?? null) ? $profile['credentials'] : [];
+
                 return [
                     'device_map_id' => $map->id,
                     'device_id' => $map->device_id,
@@ -151,7 +153,7 @@ final class ManifestCompiler
                     'snmp_version' => $map->snmp_version,
                     'icmp_enabled' => $map->icmp_enabled,
                     'os_sn_probe_enabled' => $map->os_sn_probe_enabled,
-                    'credentials' => $profile['credentials'] ?? [],
+                    'credentials' => $rawCredentials === [] ? (object) [] : $rawCredentials,
                     'ports' => $ports,
                     'processors' => $processors,
                     'mempools' => $mempools,

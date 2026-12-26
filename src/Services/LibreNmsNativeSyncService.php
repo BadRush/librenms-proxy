@@ -64,6 +64,7 @@ final class LibreNmsNativeSyncService
         }
 
         $hasDevicesTable = Schema::hasTable('devices');
+        $hasLastPingColumn = $hasDevicesTable && Schema::hasColumn('devices', 'last_ping');
         $hasPortsTable = Schema::hasTable('ports');
         $hasProcessorsTable = Schema::hasTable('processors');
         $hasMempoolsTable = Schema::hasTable('mempools');
@@ -128,7 +129,10 @@ final class LibreNmsNativeSyncService
                 $applied += $res['applied'];
 
                 $deviceUpdates['status'] = $icmpStatus > 0 ? 1 : 0;
-                $deviceUpdates['last_ping'] = Carbon::createFromTimestamp($ts)->toDateTimeString();
+                $deviceUpdates['status_reason'] = $icmpStatus > 0 ? '' : 'icmp';
+                if ($hasLastPingColumn) {
+                    $deviceUpdates['last_ping'] = Carbon::createFromTimestamp($ts)->toDateTimeString();
+                }
             }
 
             // 3. System Uptime RRD (`uptime.rrd`)

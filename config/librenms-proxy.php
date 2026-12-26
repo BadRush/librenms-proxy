@@ -56,7 +56,7 @@ return [
     | Native RRD Storage & RRDCached Integration
     |--------------------------------------------------------------------------
     */
-    'rrd_dir' => env('LIBRENMS_PROXY_RRD_DIR', '/opt/librenms/rrd'),
+    'rrd_dir' => env('LIBRENMS_PROXY_RRD_DIR'),
     'rrdtool_binary' => env('LIBRENMS_PROXY_RRDTOOL', 'rrdtool'),
     'rrdcached_address' => env('LIBRENMS_PROXY_RRDCACHED', null),
 ];

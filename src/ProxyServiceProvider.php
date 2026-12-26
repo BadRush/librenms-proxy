@@ -39,8 +39,23 @@ final class ProxyServiceProvider extends ServiceProvider
         $this->app->singleton(AlertSuppressionService::class);
         $this->app->singleton(PollerGroupSyncService::class);
         $this->app->singleton(RrdReplayService::class, static function (): RrdReplayService {
+            $configuredDir = config('librenms-proxy.rrd_dir');
+            if (! is_string($configuredDir) || trim($configuredDir) === '') {
+                $nativeConfigClass = 'App\\Facades\\LibrenmsConfig';
+                if (class_exists($nativeConfigClass)) {
+                    $detected = $nativeConfigClass::get('rrd_dir');
+                    if (is_string($detected) && trim($detected) !== '') {
+                        $configuredDir = $detected;
+                    }
+                }
+            }
+
+            $rrdDir = is_string($configuredDir) && trim($configuredDir) !== ''
+                ? $configuredDir
+                : '/opt/librenms/rrd';
+
             return new RrdReplayService(
-                rrdDir: (string) config('librenms-proxy.rrd_dir', '/opt/librenms/rrd'),
+                rrdDir: $rrdDir,
                 rrdtoolBinary: (string) config('librenms-proxy.rrdtool_binary', 'rrdtool'),
                 rrdcachedAddress: is_string(config('librenms-proxy.rrdcached_address'))
                     ? config('librenms-proxy.rrdcached_address')
