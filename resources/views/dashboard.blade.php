@@ -247,6 +247,10 @@ LIBRENMS_PROXY_TOKEN={{ $rot['bearer_token'] }}</pre>
                                 </td>
                                 <td>{{ $node->last_heartbeat_at ? $node->last_heartbeat_at->diffForHumans() : 'Never' }}</td>
                                 <td>
+                                    <form method="post" action="{{ route('librenms-proxy.nodes.discover', $node) }}" style="display:inline-block;">
+                                        @csrf
+                                        <button type="submit" class="btn btn-primary btn-xs">Discover All</button>
+                                    </form>
                                     <form method="post" action="{{ route('librenms-proxy.nodes.rotate-token', $node) }}" style="display:inline-block;">
                                         @csrf
                                         <input type="hidden" name="grace_hours" value="24">
@@ -291,12 +295,17 @@ LIBRENMS_PROXY_TOKEN={{ $rot['bearer_token'] }}</pre>
                             <th>Local IP</th>
                             <th>SNMP / Ping</th>
                             <th>OS / Model / SN</th>
+                            <th>Discovery</th>
                             <th>Status</th>
                             <th>Action</th>
                         </tr>
                     </thead>
                     <tbody>
                         @forelse ($deviceMaps as $map)
+                            @php
+                                $latestJob = $map->latestDiscoveryJob;
+                                $credSource = $credSources[$map->id] ?? 'none';
+                            @endphp
                             <tr>
                                 <td>
                                     @if ($map->device_id)
@@ -312,8 +321,35 @@ LIBRENMS_PROXY_TOKEN={{ $rot['bearer_token'] }}</pre>
                                         <span class="label label-warning">Shared IP</span>
                                     @endif
                                 </td>
-                                <td>{{ strtoupper($map->snmp_version) }}{{ $map->icmp_enabled ? ' • Ping' : '' }}</td>
+                                <td>
+                                    {{ strtoupper($map->snmp_version) }}{{ $map->icmp_enabled ? ' • Ping' : '' }}
+                                    @if ($credSource === 'native')
+                                        <span class="label label-info">Native</span>
+                                    @elseif ($credSource === 'custom')
+                                        <span class="label label-default">Custom</span>
+                                    @endif
+                                </td>
                                 <td>{{ $map->detected_os ?? '-' }} &bull; {{ $map->detected_hardware ?? '-' }} &bull; <code>{{ $map->detected_serial ?? '-' }}</code></td>
+                                <td>
+                                    @if ($latestJob && in_array($latestJob->status, ['queued', 'dispatched'], true))
+                                        <span class="label label-warning">{{ ucfirst($latestJob->status) }}</span>
+                                    @elseif ($latestJob && $latestJob->status === 'failed')
+                                        <span class="label label-danger" title="{{ $latestJob->error_message }}">Failed</span>
+                                    @elseif ($map->last_discovered_at)
+                                        @php
+                                            $sum = is_array($latestJob?->summary_json) ? $latestJob->summary_json : [];
+                                        @endphp
+                                        <span class="label label-success">Synced</span>
+                                        <span class="text-muted" style="font-size:12px;">
+                                            {{ $map->last_discovered_at->diffForHumans() }}
+                                            @if (isset($sum['ports']) || isset($sum['processors']))
+                                                &bull; {{ (int) ($sum['ports'] ?? 0) }}p / {{ (int) ($sum['processors'] ?? 0) }}c
+                                            @endif
+                                        </span>
+                                    @else
+                                        <span class="label label-default">Pending</span>
+                                    @endif
+                                </td>
                                 <td>
                                     @if ($map->proxyNode?->alerts_suppressed)
                                         <span class="label label-warning">WAN Muted</span>
@@ -324,6 +360,10 @@ LIBRENMS_PROXY_TOKEN={{ $rot['bearer_token'] }}</pre>
                                     @endif
                                 </td>
                                 <td>
+                                    <form method="post" action="{{ route('librenms-proxy.devices.discover', $map) }}" style="display:inline-block;">
+                                        @csrf
+                                        <button type="submit" class="btn btn-primary btn-xs">Discover</button>
+                                    </form>
                                     <form method="post" action="{{ route('librenms-proxy.devices.destroy', $map) }}" style="display:inline-block;">
                                         @csrf
                                         @method('DELETE')
@@ -332,7 +372,7 @@ LIBRENMS_PROXY_TOKEN={{ $rot['bearer_token'] }}</pre>
                                 </td>
                             </tr>
                         @empty
-                            <tr><td colspan="7" class="text-muted text-center">No devices assigned to a proxy yet.</td></tr>
+                            <tr><td colspan="8" class="text-muted text-center">No devices assigned to a proxy yet.</td></tr>
                         @endforelse
                     </tbody>
                 </table>

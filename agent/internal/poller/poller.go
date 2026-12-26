@@ -73,6 +73,7 @@ type MempoolTarget struct {
 	Index     string `json:"index"`
 	UsedOID   string `json:"used_oid,omitempty"`
 	FreeOID   string `json:"free_oid,omitempty"`
+	TotalOID  string `json:"total_oid,omitempty"`
 	Precision int    `json:"precision"`
 }
 
@@ -497,12 +498,18 @@ func (c *EdgeCollector) pollSNMP(dev DeviceTarget, sample *DeviceSample) {
 		})
 	}
 
-	// 4. Mempools / RAM OIDs
+	// 4. Mempools / RAM OIDs (supports used+free or hrstorage used+total)
 	for _, mem := range dev.Mempools {
-		if mem.UsedOID == "" || mem.FreeOID == "" {
+		if mem.UsedOID == "" || (mem.FreeOID == "" && mem.TotalOID == "") {
 			continue
 		}
-		res, err := client.Get([]string{mem.UsedOID, mem.FreeOID})
+		secondOID := mem.FreeOID
+		isTotal := false
+		if secondOID == "" {
+			secondOID = mem.TotalOID
+			isTotal = true
+		}
+		res, err := client.Get([]string{mem.UsedOID, secondOID})
 		if err != nil || len(res.Variables) < 2 {
 			continue
 		}
@@ -510,13 +517,23 @@ func (c *EdgeCollector) pollSNMP(dev DeviceTarget, sample *DeviceSample) {
 		if prec == 0 {
 			prec = 1
 		}
+		used := gosnmp.ToBigInt(res.Variables[0].Value).Uint64() * prec
+		second := gosnmp.ToBigInt(res.Variables[1].Value).Uint64() * prec
+		free := second
+		if isTotal {
+			if second > used {
+				free = second - used
+			} else {
+				free = 0
+			}
+		}
 		sample.Mempools = append(sample.Mempools, MempoolSample{
 			MempoolID: mem.MempoolID,
 			Type:      mem.Type,
 			Class:     mem.Class,
 			Index:     mem.Index,
-			Used:      gosnmp.ToBigInt(res.Variables[0].Value).Uint64() * prec,
-			Free:      gosnmp.ToBigInt(res.Variables[1].Value).Uint64() * prec,
+			Used:      used,
+			Free:      free,
 		})
 	}
 
@@ -560,6 +577,11 @@ func asString(v any) string {
 	default:
 		return ""
 	}
+}
+
+// DetectOSFromDescr infers a LibreNMS OS identifier from SNMP sysDescr.
+func DetectOSFromDescr(descr string) string {
+	return detectOSFromDescr(descr)
 }
 
 func detectOSFromDescr(descr string) string {

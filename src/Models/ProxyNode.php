@@ -125,6 +125,14 @@ class ProxyNode extends Model
         return $this->hasMany(ProxyOfflineEvent::class, 'proxy_node_id');
     }
 
+    /**
+     * @return HasMany<ProxyDiscoveryJob, $this>
+     */
+    public function discoveryJobs(): HasMany
+    {
+        return $this->hasMany(ProxyDiscoveryJob::class, 'proxy_node_id');
+    }
+
     public function verifyBearerToken(string $plainToken): bool
     {
         $hash = hash('sha256', $plainToken);

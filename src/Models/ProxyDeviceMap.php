@@ -6,6 +6,9 @@ namespace BadRush\Proxy\Models;
 
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
+use Illuminate\Database\Eloquent\Relations\HasMany;
+use Illuminate\Database\Eloquent\Relations\HasOne;
+use Illuminate\Support\Carbon;
 
 /**
  * @property int $id
@@ -21,6 +24,7 @@ use Illuminate\Database\Eloquent\Relations\BelongsTo;
  * @property string|null $detected_os
  * @property string|null $detected_hardware
  * @property string|null $detected_serial
+ * @property Carbon|null $last_discovered_at
  * @property bool $enabled
  */
 class ProxyDeviceMap extends Model
@@ -40,6 +44,7 @@ class ProxyDeviceMap extends Model
         'detected_os',
         'detected_hardware',
         'detected_serial',
+        'last_discovered_at',
         'enabled',
     ];
 
@@ -54,6 +59,7 @@ class ProxyDeviceMap extends Model
             'snmp_profile' => 'array',
             'icmp_enabled' => 'boolean',
             'os_sn_probe_enabled' => 'boolean',
+            'last_discovered_at' => 'datetime',
             'enabled' => 'boolean',
         ];
     }
@@ -64,5 +70,21 @@ class ProxyDeviceMap extends Model
     public function proxyNode(): BelongsTo
     {
         return $this->belongsTo(ProxyNode::class, 'proxy_node_id');
+    }
+
+    /**
+     * @return HasMany<ProxyDiscoveryJob, $this>
+     */
+    public function discoveryJobs(): HasMany
+    {
+        return $this->hasMany(ProxyDiscoveryJob::class, 'proxy_device_map_id');
+    }
+
+    /**
+     * @return HasOne<ProxyDiscoveryJob, $this>
+     */
+    public function latestDiscoveryJob(): HasOne
+    {
+        return $this->hasOne(ProxyDiscoveryJob::class, 'proxy_device_map_id')->latestOfMany('id');
     }
 }

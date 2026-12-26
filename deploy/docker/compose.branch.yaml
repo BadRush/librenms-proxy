@@ -2,7 +2,7 @@ name: librenms-proxy-branch
 
 services:
   librenms-proxy-agent:
-    image: ${LIBRENMS_PROXY_IMAGE:-librenms-proxy-agent:latest}
+    image: ${LIBRENMS_PROXY_IMAGE:-ghcr.io/badrush/librenms-proxy-agent:latest}
     container_name: librenms-proxy-agent
     restart: unless-stopped
     # Use host networking or macvlan if polling branch VLANs directly without Docker NAT
@@ -22,6 +22,7 @@ services:
     command:
       - --retention-days=${LIBRENMS_PROXY_RETENTION_DAYS:-14}
       - --max-disk-mb=${LIBRENMS_PROXY_MAX_DISK_MB:-1024}
+      - --workers=${LIBRENMS_PROXY_WORKERS:-0}
     volumes:
       - proxy_buffer:/var/lib/librenms-proxy
     deploy:

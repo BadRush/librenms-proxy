@@ -96,10 +96,13 @@ $app->make(Illuminate\Contracts\Console\Kernel::class)->bootstrap();
 use BadRush\Proxy\Models\ProxyNode;
 use BadRush\Proxy\Models\ProxyDeviceMap;
 use BadRush\Proxy\Services\PollerGroupSyncService;
+use BadRush\Proxy\Services\ReverseSnmpRelayService;
+use Illuminate\Support\Facades\Crypt;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Str;
 
 $pgSync = $app->make(PollerGroupSyncService::class);
+$relay = $app->make(ReverseSnmpRelayService::class);
 $node = ProxyNode::query()->where("site_code", "br-bdg-lab")->first();
 $plainToken = "lnp_e2e_demo_token_bandung_0001";
 $signingSecret = "e2e_demo_signing_secret_bandung_0001";
@@ -136,7 +139,37 @@ if ($devId === null) {
     ]);
 }
 
-ProxyDeviceMap::query()->updateOrCreate(
+// Wire native LibreNMS 26.11 encrypted SNMPv2c secret (community=public)
+if (Illuminate\Support\Facades\Schema::hasTable("secrets") && Illuminate\Support\Facades\Schema::hasTable("device_polling_methods")) {
+    $secretId = DB::table("secrets")->where("description", "SNMP br-bdg-rtr01 (E2E)")->value("id");
+    if ($secretId === null) {
+        $secretId = DB::table("secrets")->insertGetId([
+            "description" => "SNMP br-bdg-rtr01 (E2E)",
+            "secret_type" => "snmp-community",
+            "data" => Crypt::encrypt(json_encode(["community" => "public"])),
+            "created_at" => now(),
+            "updated_at" => now(),
+        ]);
+    }
+    $hasMethod = DB::table("device_polling_methods")
+        ->where("device_id", (int) $devId)
+        ->where("method_type", "snmp")
+        ->exists();
+    if (! $hasMethod) {
+        DB::table("device_polling_methods")->insert([
+            "device_id" => (int) $devId,
+            "method_type" => "snmp",
+            "enabled" => 1,
+            "affects_availability" => 1,
+            "secret_id" => (int) $secretId,
+            "settings" => json_encode(["port" => 161, "version" => "v2c"]),
+            "created_at" => now(),
+            "updated_at" => now(),
+        ]);
+    }
+}
+
+$map = ProxyDeviceMap::query()->updateOrCreate(
     ["logical_hostname" => "br-bdg-rtr01"],
     [
         "proxy_node_id" => $node->id,
@@ -145,10 +178,14 @@ ProxyDeviceMap::query()->updateOrCreate(
         "snmp_port" => 161,
         "snmp_version" => "v2c",
         "icmp_enabled" => true,
-        "os_sn_probe_enabled" => false,
+        "os_sn_probe_enabled" => true,
         "enabled" => true,
     ]
 );
+
+if ($map->last_discovered_at === null) {
+    $relay->enqueueForDevice($map, "auto_new");
+}
 
 echo "LIBRENMS_PROXY_UUID=" . $node->proxy_uuid . "\n";
 echo "LIBRENMS_PROXY_TOKEN=" . $plainToken . "\n";

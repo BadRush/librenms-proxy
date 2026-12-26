@@ -1,7 +1,7 @@
 # `librenms-proxy`
 
-**Lightweight HA Store-and-Forward Edge Proxy Plugin & Agent for LibreNMS 26.x+**  
-Menghadirkan kapabilitas *offline buffering* & *zero-gap chronological replay* setara **Zabbix Proxy** yang 100% dikontrol dari UI **LibreNMS Central**, ringan untuk **Branch Besar (VM)** maupun **Branch Mikro (`< 2 GB RAM` / ARM64 / Container)**.
+**Lightweight HA Store-and-Forward Proxy Plugin & Agent for LibreNMS 26.x+**  
+Menghadirkan kapabilitas *offline buffering*, *outbound reverse SNMP discovery*, & *zero-gap chronological replay* setara **Zabbix Proxy** yang 100% dikontrol dari UI **LibreNMS Central**, ringan untuk **Branch Besar (VM)** maupun **Branch Mikro (`< 2 GB RAM` / ARM64 / Container)**.
 
 ## Paket Dokumen Perencanaan & Operasional
 - **Blueprint Arsitektur & WBS/Timeline:** [docs/ARCHITECTURE_AND_BREAKDOWN.md](./docs/ARCHITECTURE_AND_BREAKDOWN.md)
@@ -11,34 +11,34 @@ Menghadirkan kapabilitas *offline buffering* & *zero-gap chronological replay* s
 
 ## Arsitektur Komponen
 1. **Central LibreNMS v2 Plugin (`badrush/librenms-proxy` — PHP 8.4+ / Laravel 12/13):**
-   - Manajemen Branch Proxy, rotasi token dengan grace window, *device assignment*, dan isolasi `poller_group` langsung dari UI LibreNMS Central (terverifikasi terhadap `librenms/librenms:26.11.0`).
-   - Endpoint API `/api/proxy/v1/heartbeat`, `/manifest`, dan `/ingest`.
-   - Verifikasi keaslian data (**TLS 1.3 + Bearer Token SHA-256 + Encrypted `signing_secret` + HMAC-SHA256 Hash-Chain + NTP Clock-Skew Guard + Strict Branch Tenant Isolation**).
-   - **Chronological Native RRD Replay Engine** (kompatibel 100% dengan `icmp-perf.rrd` 5-DS & `port-id*.rrd` 15-DS `PortRrd::COUNTERS` via `rrdtool update --template` / `rrdcached`).
-   - **Proxy-Aware Alert Suppression** (1 alert `Branch Proxy Unreachable` saat WAN putus, anti *alert storm*).
-2. **Branch Edge Poller (`agent/` — Go 1.24 Static Binary + Pure-Go SQLite WAL):**
-   - Single static binary (`CGO_ENABLED=0`, ~25–50 MB RAM, tanpa MariaDB/PHP/Redis di branch).
+   - **1 Proxy = 1 Poller Group:** Tambah device langsung dari native `Devices -> Add Device` (pilih Proxy pada dropdown Poller Group; default `0` tetap Master) + shortcut khusus **Shared IP Device** di UI `Plugins -> Proxies`.
+   - **Auto-Sync Kredensial SNMP LibreNMS 26.11+:** Membaca otomatis `device_polling_methods` & `secrets` terenkripsi (`SNMPv2c` & `SNMPv3`) dengan opsi override per-device.
+   - **Outbound Reverse SNMP Discovery Relay:** Endpoint `/api/proxy/v1/discovery/poll` & `/result` (HMAC-SHA256 signed, anti-SSRF whitelist) untuk auto-discover `ports`, `processors`, `mempools`, `sensors`, OS/hardware/serial perangkat di balik NAT tanpa membuka port inbound.
+   - Endpoint telemetry `/api/proxy/v1/heartbeat`, `/manifest`, dan `/ingest` (`Content-Encoding: gzip`, TLS 1.3, Bearer SHA-256, HMAC-SHA256 Hash-Chain, Time Drift Guard, Discontinuity Checkpoint).
+   - **Chronological Native RRD Replay Engine** (kompatibel 100% dengan `icmp-perf.rrd`, `port-id*.rrd` 15-DS, `uptime.rrd`, `processor-*.rrd`, `mempool-*.rrd`, `sensor-*.rrd`).
+   - **Proxy-Aware Alert Suppression** (otomatis membuka/menutup native LibreNMS `alert_schedule` + `alert_schedulables` saat WAN branch putus/pulih).
+2. **Branch Proxy Agent (`agent/` — Go 1.24 Static Binary v0.3.0 + Pure-Go SQLite WAL):**
+   - Single static binary (`CGO_ENABLED=0`, ~25–50 MB RAM, tanpa MariaDB/PHP/Redis di branch) untuk `linux/amd64` & `linux/arm64`.
    - Outbound-only HTTPS/TLS 1.3 (aman di belakang NAT/firewall) & mendukung **Overlapping Private IP**.
-   - Fase 1 Polling: ICMP (min/avg/max RTT, loss, up/down), `IF-MIB` 64-bit, CPU/RAM/Uptime, Health Sensors, dan deteksi OS/Hardware/Serial Number.
-   - **SQLite WAL FIFO Ring Buffer** (default 14 hari / 2 GB) — seluruh data offline ter-replay kronologis begitu WAN pulih.
+   - Bounded concurrent SNMPv2c/v3 + ICMP poller, outbound reverse SNMP discovery executor, & **SQLite WAL FIFO Ring Buffer** (default 14 hari / 2 GB) untuk zero-gap replay pasca WAN outage.
 
 ---
 
-## Quick Start Developer (`Makefile` & Docker)
+## Quick Start Developer & Live E2E (`Makefile` & Docker)
 
 ```bash
-# 1. Bangun image test PHP 8.4 + rrdtool & install dependency Composer
-make build-php-image
-make composer-install
-
-# 2. Jalankan seluruh verifikasi (PHPUnit + real rrdtool zero-gap + PHPStan + Pint + Go vet/test + Compose)
+# 1. Jalankan seluruh verifikasi (PHPUnit + real rrdtool zero-gap + PHPStan L6 + Pint + Go vet/test + Compose)
 make verify-all
 
-# 3. Cross-compile static binary Go untuk Branch Besar (amd64) & Branch Mikro (arm64)
+# 2. Cross-compile static binary Go untuk Branch Besar (amd64) & Branch Mikro (arm64)
 make build-agent
 
-# 4. Jalankan local dev stack LibreNMS 26.11 + MariaDB 11.4 + Redis 7 + RRDCached
-make dev-up
+# 3. Jalankan Live E2E Stack (LibreNMS 26.11 + plugin + snmpd NAT branch simulator + live Go Proxy Agent)
+make e2e-up
+
+# 4. Simulasi WAN branch putus & pulih secara live (uji buffering SQLite WAL + zero-gap replay)
+make e2e-wan-cut
+make e2e-wan-restore
 ```
 
 Template konfigurasi & deployment produksi tersedia pada:

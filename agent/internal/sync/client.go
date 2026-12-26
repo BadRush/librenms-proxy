@@ -14,7 +14,9 @@ import (
 	"strings"
 	"time"
 
+	"github.com/BadRush/librenms-proxy/agent/internal/crypto"
 	"github.com/BadRush/librenms-proxy/agent/internal/poller"
+	"github.com/BadRush/librenms-proxy/agent/internal/relay"
 	"github.com/BadRush/librenms-proxy/agent/internal/storage"
 )
 
@@ -23,6 +25,7 @@ type Client struct {
 	BaseURL            string
 	ProxyUUID          string
 	BearerToken        string
+	SigningSecret      string
 	AgentVersion       string
 	UseGzip            bool
 	ReconnectJitterMax time.Duration
@@ -30,6 +33,18 @@ type Client struct {
 	Queue              *storage.Queue
 
 	wasOffline bool
+}
+
+type DiscoveryPollResponse struct {
+	Status string              `json:"status"`
+	Job    *relay.DiscoveryJob `json:"job,omitempty"`
+}
+
+type DiscoverySubmitResponse struct {
+	Status          string `json:"status"`
+	JobID           int64  `json:"job_id"`
+	ManifestVersion int    `json:"manifest_version"`
+	Error           string `json:"error,omitempty"`
 }
 
 type HeartbeatResponse struct {
@@ -300,6 +315,67 @@ func (c *Client) pushBatch(ctx context.Context, b storage.Batch, discontinuity *
 		acked = b.Seq
 	}
 	return acked, discontinuity != nil || ir.DiscontinuityAcknowledged, nil
+}
+
+// PollDiscovery checks Central for an outbound reverse SNMP discovery job assigned to this proxy.
+// Returns (nil, nil) when no discovery job is queued (HTTP 204).
+func (c *Client) PollDiscovery(ctx context.Context) (*relay.DiscoveryJob, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.BaseURL+"/api/proxy/v1/discovery/poll", bytes.NewReader([]byte("{}")))
+	if err != nil {
+		return nil, err
+	}
+	c.setCommonHeaders(req)
+
+	resp, err := c.HTTP.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode == http.StatusNoContent {
+		return nil, nil
+	}
+	if resp.StatusCode != http.StatusOK {
+		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
+		return nil, fmt.Errorf("discovery poll HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(raw)))
+	}
+
+	var pr DiscoveryPollResponse
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 2<<20)).Decode(&pr); err != nil {
+		return nil, err
+	}
+	return pr.Job, nil
+}
+
+// SubmitDiscoveryResult signs and posts a completed reverse SNMP discovery result back to Central.
+func (c *Client) SubmitDiscoveryResult(ctx context.Context, res relay.DiscoveryResult) (int, error) {
+	rawBody, err := json.Marshal(res)
+	if err != nil {
+		return 0, err
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.BaseURL+"/api/proxy/v1/discovery/result", bytes.NewReader(rawBody))
+	if err != nil {
+		return 0, err
+	}
+	c.setCommonHeaders(req)
+
+	bodyHash := crypto.ComputePayloadHash(rawBody)
+	req.Header.Set("X-Proxy-Signature", crypto.SignChainHash(c.SigningSecret, bodyHash))
+
+	resp, err := c.HTTP.Do(req)
+	if err != nil {
+		return 0, err
+	}
+	defer resp.Body.Close()
+
+	var sr DiscoverySubmitResponse
+	_ = json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&sr)
+
+	if resp.StatusCode != http.StatusOK {
+		return 0, fmt.Errorf("discovery result HTTP %d (%s)", resp.StatusCode, sr.Error)
+	}
+	return sr.ManifestVersion, nil
 }
 
 func (c *Client) setCommonHeaders(req *http.Request) {

@@ -12,6 +12,10 @@ use Illuminate\Support\Facades\Schema;
 
 final class ManifestCompiler
 {
+    public function __construct(
+        private readonly NativeSnmpCredentialResolver $credentialResolver = new NativeSnmpCredentialResolver,
+    ) {}
+
     /**
      * Default Phase 1 (MVP) Core Network & Health OIDs.
      *
@@ -113,14 +117,30 @@ final class ManifestCompiler
                         $mempools = DB::table('mempools')
                             ->where('device_id', $map->device_id)
                             ->orderBy('mempool_id')
-                            ->get(['mempool_id', 'mempool_type', 'mempool_class', 'mempool_index', 'mempool_precision'])
-                            ->map(static fn (object $m): array => [
-                                'mempool_id' => (int) $m->mempool_id,
-                                'type' => (string) $m->mempool_type,
-                                'class' => (string) ($m->mempool_class ?? 'system'),
-                                'index' => (string) $m->mempool_index,
-                                'precision' => max(1, (int) ($m->mempool_precision ?? 1)),
-                            ])
+                            ->get(['mempool_id', 'mempool_type', 'mempool_class', 'mempool_index', 'mempool_precision', 'mempool_used_oid', 'mempool_free_oid', 'mempool_total_oid'])
+                            ->map(static function (object $m): array {
+                                $type = (string) $m->mempool_type;
+                                $idx = (string) $m->mempool_index;
+                                $usedOid = is_string($m->mempool_used_oid ?? null) ? trim($m->mempool_used_oid) : '';
+                                $freeOid = is_string($m->mempool_free_oid ?? null) ? trim($m->mempool_free_oid) : '';
+                                $totalOid = is_string($m->mempool_total_oid ?? null) ? trim($m->mempool_total_oid) : '';
+
+                                if ($usedOid === '' && $type === 'hrstorage' && $idx !== '') {
+                                    $usedOid = '.1.3.6.1.2.1.25.2.3.1.6.'.$idx;
+                                    $totalOid = $totalOid !== '' ? $totalOid : '.1.3.6.1.2.1.25.2.3.1.5.'.$idx;
+                                }
+
+                                return [
+                                    'mempool_id' => (int) $m->mempool_id,
+                                    'type' => $type,
+                                    'class' => (string) ($m->mempool_class ?? 'system'),
+                                    'index' => $idx,
+                                    'used_oid' => $usedOid,
+                                    'free_oid' => $freeOid,
+                                    'total_oid' => $totalOid,
+                                    'precision' => max(1, (int) ($m->mempool_precision ?? 1)),
+                                ];
+                            })
                             ->all();
                     }
 
@@ -142,15 +162,16 @@ final class ManifestCompiler
                     }
                 }
 
-                $rawCredentials = is_array($profile['credentials'] ?? null) ? $profile['credentials'] : [];
+                $resolved = $this->credentialResolver->resolveForDeviceMap($map);
+                $rawCredentials = $resolved['credentials'];
 
                 return [
                     'device_map_id' => $map->id,
                     'device_id' => $map->device_id,
                     'logical_hostname' => $map->logical_hostname,
                     'target_ip' => $map->target_ip,
-                    'snmp_port' => $map->snmp_port,
-                    'snmp_version' => $map->snmp_version,
+                    'snmp_port' => $resolved['snmp_port'],
+                    'snmp_version' => $resolved['snmp_version'],
                     'icmp_enabled' => $map->icmp_enabled,
                     'os_sn_probe_enabled' => $map->os_sn_probe_enabled,
                     'credentials' => $rawCredentials === [] ? (object) [] : $rawCredentials,

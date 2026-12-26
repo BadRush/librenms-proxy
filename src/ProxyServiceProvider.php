@@ -4,16 +4,20 @@ declare(strict_types=1);
 
 namespace BadRush\Proxy;
 
+use BadRush\Proxy\Console\Commands\ScheduleProxyDiscoveryCommand;
 use BadRush\Proxy\Console\Commands\SweepStaleProxiesCommand;
 use BadRush\Proxy\Hooks\DeviceOverview;
 use BadRush\Proxy\Hooks\Menu;
 use BadRush\Proxy\Hooks\Settings;
+use BadRush\Proxy\Observers\DevicePollingMethodProxyObserver;
 use BadRush\Proxy\Observers\DeviceProxySyncObserver;
 use BadRush\Proxy\Services\AlertSuppressionService;
 use BadRush\Proxy\Services\HmacChainVerifier;
 use BadRush\Proxy\Services\LibreNmsNativeSyncService;
 use BadRush\Proxy\Services\ManifestCompiler;
+use BadRush\Proxy\Services\NativeSnmpCredentialResolver;
 use BadRush\Proxy\Services\PollerGroupSyncService;
+use BadRush\Proxy\Services\ReverseSnmpRelayService;
 use BadRush\Proxy\Services\RrdReplayService;
 use Illuminate\Cache\RateLimiting\Limit;
 use Illuminate\Console\Scheduling\Schedule;
@@ -35,6 +39,8 @@ final class ProxyServiceProvider extends ServiceProvider
         $this->mergeConfigFrom(__DIR__.'/../config/librenms-proxy.php', self::PLUGIN_NAME);
 
         $this->app->singleton(HmacChainVerifier::class);
+        $this->app->singleton(NativeSnmpCredentialResolver::class);
+        $this->app->singleton(ReverseSnmpRelayService::class);
         $this->app->singleton(ManifestCompiler::class);
         $this->app->singleton(AlertSuppressionService::class);
         $this->app->singleton(PollerGroupSyncService::class);
@@ -82,6 +88,7 @@ final class ProxyServiceProvider extends ServiceProvider
         if ($this->app->runningInConsole()) {
             $this->commands([
                 SweepStaleProxiesCommand::class,
+                ScheduleProxyDiscoveryCommand::class,
             ]);
         }
 
@@ -92,15 +99,25 @@ final class ProxyServiceProvider extends ServiceProvider
                 $schedule->command('librenms-proxy:sweep-stale')
                     ->everyMinute()
                     ->withoutOverlapping();
+                $schedule->command('librenms-proxy:schedule-discovery')
+                    ->hourly()
+                    ->withoutOverlapping();
             }
         });
 
-        // Attach native LibreNMS Device observer so `Devices -> Add Device` / `Edit Device`
-        // automatically routes devices assigned to a Proxy's Poller Group (default 0 = Master).
+        // Attach native LibreNMS Device & DevicePollingMethod observers so
+        // `Devices -> Add Device` / `Edit Device` automatically routes devices
+        // to the selected Proxy's Poller Group and syncs native 26.11 SNMP secrets.
         /** @var class-string $nativeDeviceClass */
         $nativeDeviceClass = 'App\\Models\\Device';
         if (class_exists($nativeDeviceClass) && is_subclass_of($nativeDeviceClass, Model::class)) {
             $nativeDeviceClass::observe(DeviceProxySyncObserver::class);
+        }
+
+        /** @var class-string $nativePollingMethodClass */
+        $nativePollingMethodClass = 'App\\Models\\DevicePollingMethod';
+        if (class_exists($nativePollingMethodClass) && is_subclass_of($nativePollingMethodClass, Model::class)) {
+            $nativePollingMethodClass::observe(DevicePollingMethodProxyObserver::class);
         }
 
         if ($this->app->bound(PluginManagerInterface::class)) {

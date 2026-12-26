@@ -94,7 +94,6 @@ services:
       RRDCACHED: rrdcached:42217
       MEMORY_LIMIT: 512M
       LIBRENMS_PROXY_RRD_DIR: /data/rrd
-      LIBRENMS_PROXY_RRDCACHED: rrdcached:42217
       LIBRENMS_PROXY_AUTO_POLLER_GROUP: "true"
       LIBRENMS_PROXY_AUTO_ALERT_SCHEDULE: "true"
       LIBRENMS_PROXY_HEARTBEAT_TIMEOUT: "90"
@@ -108,15 +107,25 @@ services:
       timeout: 5s
       retries: 25
 
-  # Simulated branch router behind NAT/isolated LAN (unreachable directly from Central!)
+  # Simulated branch router behind NAT/isolated LAN with real snmpd (unreachable directly from Central!)
   branch-device-a:
-    image: alpine:latest
+    image: librenms/librenms:26.11.0
     container_name: librenms-proxy-e2e-branch-rtr01
     hostname: br-bdg-rtr01
     networks:
       branch_lan:
         ipv4_address: 172.30.10.10
-    command: ["sh", "-c", "sleep infinity"]
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        cat <<'EOF' >/tmp/snmpd.conf
+        agentAddress udp:161
+        rocommunity public default
+        sysName br-bdg-rtr01
+        sysLocation Bandung Branch NAT Lab
+        sysContact noc@example.local
+        EOF
+        exec /usr/sbin/snmpd -f -Lo -C -c /tmp/snmpd.conf
 
   # Live Branch Proxy Agent (runs prebuilt static Go binary, connects WAN + isolated Branch LAN)
   edge-agent:

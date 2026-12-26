@@ -35,7 +35,7 @@ final class DeviceOverview implements DeviceOverviewHook
     ): View {
         $deviceId = $device !== null && isset($device->device_id) ? (int) $device->device_id : null;
         $mapping = $deviceId !== null
-            ? ProxyDeviceMap::query()->with('proxyNode')->where('device_id', $deviceId)->first()
+            ? ProxyDeviceMap::query()->with(['proxyNode', 'latestDiscoveryJob'])->where('device_id', $deviceId)->first()
             : null;
 
         return view("{$pluginName}::device-overview", [

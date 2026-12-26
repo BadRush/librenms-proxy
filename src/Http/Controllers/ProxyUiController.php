@@ -8,7 +8,9 @@ use BadRush\Proxy\Models\ProxyDeviceMap;
 use BadRush\Proxy\Models\ProxyIngestBatch;
 use BadRush\Proxy\Models\ProxyNode;
 use BadRush\Proxy\Models\ProxyOfflineEvent;
+use BadRush\Proxy\Services\NativeSnmpCredentialResolver;
 use BadRush\Proxy\Services\PollerGroupSyncService;
+use BadRush\Proxy\Services\ReverseSnmpRelayService;
 use Illuminate\Contracts\View\View;
 use Illuminate\Database\Eloquent\Collection;
 use Illuminate\Http\RedirectResponse;
@@ -21,6 +23,8 @@ final class ProxyUiController
 {
     public function __construct(
         private readonly PollerGroupSyncService $pollerGroupSync,
+        private readonly ReverseSnmpRelayService $discoveryRelay,
+        private readonly NativeSnmpCredentialResolver $credentialResolver,
     ) {}
 
     public function index(Request $request): View
@@ -38,14 +42,16 @@ final class ProxyUiController
 
         /** @var Collection<int, ProxyDeviceMap> $deviceMaps */
         $deviceMaps = ProxyDeviceMap::query()
-            ->with('proxyNode')
+            ->with(['proxyNode', 'latestDiscoveryJob'])
             ->orderBy('logical_hostname')
             ->get();
 
-        // Detect shared/overlapping private IPs across branches
+        // Detect shared/overlapping private IPs across branches & credential sources
         $ipCounts = [];
+        $credSources = [];
         foreach ($deviceMaps as $map) {
             $ipCounts[$map->target_ip] = ($ipCounts[$map->target_ip] ?? 0) + 1;
+            $credSources[$map->id] = $this->credentialResolver->resolveForDeviceMap($map)['source'];
         }
 
         $recentEvents = ProxyOfflineEvent::query()
@@ -80,6 +86,7 @@ final class ProxyUiController
             'offlineNodes' => $offlineNodes,
             'deviceMaps' => $deviceMaps,
             'ipCounts' => $ipCounts,
+            'credSources' => $credSources,
             'recentEvents' => $recentEvents,
             'recentBatches' => $recentBatches,
             'stats' => $stats,
@@ -283,14 +290,17 @@ final class ProxyUiController
                 'community' => (string) ($validated['community'] ?? ''),
             ], static fn (string $v): bool => $v !== '');
 
-        ProxyDeviceMap::query()->create([
+        $map = ProxyDeviceMap::query()->create([
             'proxy_node_id' => $node->id,
             'device_id' => $nativeDeviceId,
             'logical_hostname' => $validated['logical_hostname'],
             'target_ip' => $validated['target_ip'],
             'snmp_port' => (int) ($validated['snmp_port'] ?? 161),
             'snmp_version' => $validated['snmp_version'],
-            'snmp_profile' => ['credentials' => $credentials],
+            'snmp_profile' => [
+                'credentials' => $credentials,
+                'credential_source' => $credentials !== [] ? 'custom' : 'native',
+            ],
             'icmp_enabled' => true,
             'os_sn_probe_enabled' => true,
             'enabled' => true,
@@ -298,9 +308,31 @@ final class ProxyUiController
 
         ProxyNode::query()->whereKey($node->id)->increment('manifest_version');
 
+        if (config('librenms-proxy.auto_discover_new_devices', true) && Schema::hasTable('proxy_discovery_jobs')) {
+            $this->discoveryRelay->enqueueForDevice($map, 'auto_new');
+        }
+
         return redirect()
             ->route('librenms-proxy.dashboard', ['tab' => 'devices'])
-            ->with('proxy_notice', sprintf('Added %s (%s) to %s.', $validated['logical_hostname'], $validated['target_ip'], $node->site_code));
+            ->with('proxy_notice', sprintf('Added %s (%s) to %s and queued discovery.', $validated['logical_hostname'], $validated['target_ip'], $node->site_code));
+    }
+
+    public function discoverProxy(ProxyNode $proxyNode): RedirectResponse
+    {
+        $queued = $this->discoveryRelay->enqueueForProxy($proxyNode, 'manual');
+
+        return redirect()
+            ->route('librenms-proxy.dashboard', ['tab' => 'proxies'])
+            ->with('proxy_notice', sprintf('Queued discovery for %d device(s) on %s.', $queued, $proxyNode->site_code));
+    }
+
+    public function discoverDevice(ProxyDeviceMap $deviceMap): RedirectResponse
+    {
+        $this->discoveryRelay->enqueueForDevice($deviceMap, 'manual');
+
+        return redirect()
+            ->back()
+            ->with('proxy_notice', sprintf('Queued discovery for %s.', $deviceMap->logical_hostname));
     }
 
     public function destroyDevice(ProxyDeviceMap $deviceMap): RedirectResponse

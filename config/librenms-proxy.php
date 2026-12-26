@@ -43,6 +43,15 @@ return [
 
     /*
     |--------------------------------------------------------------------------
+    | Outbound Reverse SNMP Discovery Relay
+    |--------------------------------------------------------------------------
+    */
+    'auto_discover_new_devices' => (bool) env('LIBRENMS_PROXY_AUTO_DISCOVER_NEW', true),
+    'discovery_interval_hours' => (int) env('LIBRENMS_PROXY_DISCOVERY_INTERVAL_HOURS', 24),
+    'discovery_job_timeout_seconds' => (int) env('LIBRENMS_PROXY_DISCOVERY_TIMEOUT_SECONDS', 180),
+
+    /*
+    |--------------------------------------------------------------------------
     | Control Plane Web UI Middleware & API Rate Limiting
     |--------------------------------------------------------------------------
     | In production LibreNMS, protect Control Plane routes with `auth` and

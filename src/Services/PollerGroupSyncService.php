@@ -18,6 +18,11 @@ use Illuminate\Support\Facades\Schema;
  */
 final class PollerGroupSyncService
 {
+    public function __construct(
+        private readonly NativeSnmpCredentialResolver $credentialResolver = new NativeSnmpCredentialResolver,
+        private readonly ?ReverseSnmpRelayService $discoveryRelay = null,
+    ) {}
+
     public function ensurePollerGroupForProxy(ProxyNode $node): ?int
     {
         if (! config('librenms-proxy.auto_poller_group', true) || ! Schema::hasTable('poller_groups')) {
@@ -140,11 +145,22 @@ final class PollerGroupSyncService
                 'community' => (string) ($deviceData['community'] ?? ''),
             ], static fn (string $v): bool => $v !== '');
 
+        // LibreNMS 26.11+: pull SNMP version/port/credentials from device_polling_methods + secrets
+        if ($credentials === []) {
+            $nativeSnmp = $this->credentialResolver->resolveFromNativeLibreNms($deviceId);
+            if ($nativeSnmp !== null) {
+                $snmpVer = $nativeSnmp['snmp_version'];
+                $snmpPort = $nativeSnmp['snmp_port'];
+                $credentials = $nativeSnmp['credentials'];
+            }
+        }
+
         $oldProxyId = $existing?->proxy_node_id;
 
         $profile = $existing !== null ? ($existing->snmp_profile ?? []) : [];
-        if ($credentials !== []) {
+        if ($credentials !== [] && ($profile['credential_source'] ?? null) !== 'custom') {
             $profile['credentials'] = $credentials;
+            $profile['credential_source'] = 'native';
         }
 
         if ($existing !== null) {
@@ -180,6 +196,11 @@ final class PollerGroupSyncService
         ]);
 
         $this->bumpManifestVersion($targetProxy->id);
+
+        if ($enabled && config('librenms-proxy.auto_discover_new_devices', true) && Schema::hasTable('proxy_discovery_jobs')) {
+            $relay = $this->discoveryRelay ?? new ReverseSnmpRelayService($this->credentialResolver);
+            $relay->enqueueForDevice($map, 'auto_new');
+        }
 
         return $map;
     }

@@ -11,11 +11,12 @@ import (
 	"time"
 
 	"github.com/BadRush/librenms-proxy/agent/internal/poller"
+	"github.com/BadRush/librenms-proxy/agent/internal/relay"
 	"github.com/BadRush/librenms-proxy/agent/internal/storage"
 	proxysync "github.com/BadRush/librenms-proxy/agent/internal/sync"
 )
 
-const agentVersion = "0.2.0"
+const agentVersion = "0.3.0"
 
 func main() {
 	centralURL := flag.String("central-url", envOrDefault("LIBRENMS_PROXY_CENTRAL_URL", "https://librenms.local"), "Central LibreNMS HTTPS URL")
@@ -39,7 +40,9 @@ func main() {
 	defer q.Close()
 
 	client := proxysync.NewClient(*centralURL, *proxyUUID, *bearerToken, agentVersion, q)
+	client.SigningSecret = *signingSecret
 	collector := poller.NewEdgeCollectorWithWorkers(3*time.Second, *workers)
+	discoveryExec := relay.NewExecutor(8 * time.Second)
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
@@ -66,14 +69,47 @@ func main() {
 
 	pollTicker := time.NewTicker(pollInterval)
 	heartbeatTicker := time.NewTicker(30 * time.Second)
+	discoveryTicker := time.NewTicker(15 * time.Second)
 	defer pollTicker.Stop()
 	defer heartbeatTicker.Stop()
+	defer discoveryTicker.Stop()
+
+	runDiscoveryPass := func() {
+		pending, cErr := q.Count(ctx)
+		if cErr != nil || pending > 0 {
+			return
+		}
+		for i := 0; i < 5; i++ {
+			job, pErr := client.PollDiscovery(ctx)
+			if pErr != nil || job == nil {
+				return
+			}
+			log.Printf("executing reverse SNMP discovery job #%d for %s (%s)", job.JobID, job.LogicalHostname, job.TargetIP)
+			res := discoveryExec.Execute(ctx, *job)
+			newVer, sErr := client.SubmitDiscoveryResult(ctx, res)
+			if sErr != nil {
+				log.Printf("failed to submit discovery job #%d: %v", job.JobID, sErr)
+				return
+			}
+			log.Printf("completed discovery job #%d (%s): %d ports, %d cpus, %d mempools, %d sensors (manifest v%d)",
+				job.JobID, res.Status, len(res.Ports), len(res.Processors), len(res.Mempools), len(res.Sensors), newVer)
+			if m, _, mErr := client.RefreshManifest(ctx); mErr == nil && m != nil {
+				manifest = m
+			}
+		}
+	}
+
+	// Run one discovery check on startup if online & queue empty
+	runDiscoveryPass()
 
 	for {
 		select {
 		case <-ctx.Done():
 			log.Println("shutting down librenms-proxy-agent cleanly")
 			return
+
+		case <-discoveryTicker.C:
+			runDiscoveryPass()
 
 		case <-heartbeatTicker.C:
 			hb, err := client.Heartbeat(ctx)

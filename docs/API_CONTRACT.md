@@ -162,13 +162,12 @@ Mengirim satu batch sampel kronologis dari ekor FIFO SQLite WAL (`ORDER BY seq A
 
 ---
 
-### 2.4 `POST /api/proxy/v1/discovery/poll` (Fase 2 — Reverse SNMP Relay)
+### 2.4 `POST /api/proxy/v1/discovery/poll` & `POST /api/proxy/v1/discovery/result` (Reverse SNMP Discovery Relay)
 
-Channel outbound long-poll/WebSocket untuk mengizinkan LibreNMS Central menjalankan native auto-discovery (`./lnms device:discover`) terhadap perangkat di belakang NAT/overlapping IP tanpa membuka port inbound di branch.
+Channel outbound HTTPS untuk menjalankan SNMP discovery terhadap perangkat di belakang NAT/overlapping IP tanpa membuka port inbound di branch.
 
-- **Agent** memanggil `POST /api/proxy/v1/discovery/poll` saat status online dan antrean FIFO kosong.
-- **Central** mengembalikan job SNMP bounded (`get` / `bulkwalk`, timeout max `10s`, target terbatas pada `proxy_device_maps` milik proxy terkait).
-- **Agent** mengeksekusi query SNMP lokal dan memposting hasil bertanda-tangan ke `/api/proxy/v1/discovery/result`.
+- **Poll (`POST /api/proxy/v1/discovery/poll`):** Dipanggil oleh Agent saat online dan antrean FIFO kosong (`204 No Content` jika tidak ada job; `200 OK` dengan objek `job` berisi `job_id`, `target_ip`, `snmp_port`, `snmp_version`, `credentials` yang sudah di-resolve dari LibreNMS 26.11 `device_polling_methods`+`secrets` atau override Shared IP, `timeout_sec <= 10`, dan `max_interfaces`). Target dibatasi ketat hanya pada `proxy_device_maps` milik proxy terkait (anti-SSRF).
+- **Result (`POST /api/proxy/v1/discovery/result`):** Agent melakukan bounded SNMP walk lokal (`system`, `ports`, `processors`, `mempools`, `sensors`) dan mengirim payload JSON dengan header `X-Proxy-Signature: sha256=<HMAC_SHA256(signing_secret, SHA256(raw_body))>`. Central memverifikasi tanda tangan & kepemilikan job, meng-upsert tabel native LibreNMS (`devices`, `ports`, `processors`, `mempools`, `sensors`), mencatat `eventlog`, dan menaikkan `manifest_version`.
 
 ---
 

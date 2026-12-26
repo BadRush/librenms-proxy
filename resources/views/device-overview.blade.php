@@ -15,6 +15,25 @@
                     <tr><td class="text-muted">Local IP</td><td><code>{{ $mapping->target_ip }}</code></td></tr>
                     <tr><td class="text-muted">Pending Sync</td><td>{{ $mapping->proxyNode->queued_batches > 0 ? $mapping->proxyNode->queued_batches.' cycles' : '0' }}</td></tr>
                     <tr><td class="text-muted">Last Seen</td><td>{{ $mapping->proxyNode->last_heartbeat_at ? $mapping->proxyNode->last_heartbeat_at->diffForHumans() : 'Never' }}</td></tr>
+                    <tr>
+                        <td class="text-muted">Last Discovery</td>
+                        <td>
+                            @php
+                                $job = $mapping->latestDiscoveryJob;
+                            @endphp
+                            @if ($job && in_array($job->status, ['queued', 'dispatched'], true))
+                                <span class="label label-warning">{{ ucfirst($job->status) }}</span>
+                            @elseif ($mapping->last_discovered_at)
+                                {{ $mapping->last_discovered_at->diffForHumans() }}
+                            @else
+                                Never
+                            @endif
+                            <form method="post" action="{{ route('librenms-proxy.devices.discover', $mapping) }}" style="display:inline-block; float:right;">
+                                @csrf
+                                <button type="submit" class="btn btn-primary btn-xs">Discover</button>
+                            </form>
+                        </td>
+                    </tr>
                 </table>
             @else
                 <p class="text-muted" style="margin-bottom: 0;">Polled directly by Master.</p>
