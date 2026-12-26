@@ -5,14 +5,14 @@ declare(strict_types=1);
 namespace BadRush\Proxy\Http\Controllers;
 
 use BadRush\Proxy\Http\Middleware\AuthenticateProxy;
-use BadRush\Proxy\Models\ProxyDeviceMap;
+use BadRush\Proxy\Jobs\ApplyProxyBatchJob;
 use BadRush\Proxy\Models\ProxyIngestBatch;
 use BadRush\Proxy\Models\ProxyNode;
 use BadRush\Proxy\Models\ProxyOfflineEvent;
 use BadRush\Proxy\Services\AlertSuppressionService;
 use BadRush\Proxy\Services\HmacChainVerifier;
+use BadRush\Proxy\Services\LibreNmsNativeSyncService;
 use BadRush\Proxy\Services\ManifestCompiler;
-use BadRush\Proxy\Services\RrdReplayService;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
@@ -22,7 +22,7 @@ final class ProxyApiController
     public function __construct(
         private readonly HmacChainVerifier $verifier,
         private readonly ManifestCompiler $manifestCompiler,
-        private readonly RrdReplayService $rrdReplay,
+        private readonly LibreNmsNativeSyncService $nativeSync,
         private readonly AlertSuppressionService $alertSuppression,
     ) {}
 
@@ -61,7 +61,7 @@ final class ProxyApiController
                 'severity' => $skew['status'] === 'reject' ? 'critical' : 'warning',
                 'occurred_at' => time(),
                 'message' => sprintf(
-                    'Clock skew detected on proxy %s (%ds). Check NTP/Chrony synchronization.',
+                    'Time drift detected on proxy %s (%ds). Check NTP synchronization.',
                     $node->site_code,
                     $skew['skew_sec'],
                 ),
@@ -75,6 +75,7 @@ final class ProxyApiController
             'clock_skew_sec' => $skew['skew_sec'],
             'clock_status' => $skew['status'],
             'recovered' => $recovered,
+            'chain_generation' => max(1, (int) ($node->chain_generation ?? 1)),
             'manifest_version' => $node->manifest_version,
             'last_acked_seq' => $node->last_acked_seq,
             'last_chain_hash' => $node->last_chain_hash,
@@ -113,17 +114,32 @@ final class ProxyApiController
             ], 422);
         }
 
-        $seq = (int) $request->input('seq', 0);
+        $envelope = $this->decodeEnvelope($request);
+        if ($envelope === null) {
+            return response()->json(['error' => 'invalid_batch_envelope'], 422);
+        }
+
+        $seq = is_numeric($envelope['seq'] ?? null) ? (int) $envelope['seq'] : 0;
         $headerSeqRaw = $request->header('X-Proxy-Seq');
         if ($headerSeqRaw !== null && $headerSeqRaw !== '' && (int) $headerSeqRaw !== $seq) {
             return response()->json(['error' => 'seq_header_mismatch'], 422);
         }
 
-        $collectedAt = (int) $request->input('collected_at', 0);
-        $prevHash = (string) $request->input('prev_hash', '');
-        $chainHash = (string) $request->input('chain_hash', '');
-        $rawPayloadJson = (string) $request->input('payload_raw', '');
+        $chainGenHeader = $request->header('X-Proxy-Chain-Gen');
+        $chainGeneration = null;
+        if ($chainGenHeader !== null && $chainGenHeader !== '') {
+            $chainGeneration = (int) $chainGenHeader;
+        } elseif (is_numeric($envelope['chain_generation'] ?? null)) {
+            $chainGeneration = (int) $envelope['chain_generation'];
+        }
+
+        $collectedAt = is_numeric($envelope['collected_at'] ?? null) ? (int) $envelope['collected_at'] : 0;
+        $prevHash = is_string($envelope['prev_hash'] ?? null) ? $envelope['prev_hash'] : '';
+        $chainHash = is_string($envelope['chain_hash'] ?? null) ? $envelope['chain_hash'] : '';
+        $rawPayloadJson = is_string($envelope['payload_raw'] ?? null) ? $envelope['payload_raw'] : '';
         $signatureHeader = (string) $request->header('X-Proxy-Signature', '');
+        /** @var array<string, mixed>|null $discontinuity */
+        $discontinuity = is_array($envelope['discontinuity'] ?? null) ? $envelope['discontinuity'] : null;
 
         if ($seq <= 0 || $collectedAt <= 0 || $rawPayloadJson === '') {
             return response()->json(['error' => 'invalid_batch_envelope'], 422);
@@ -135,6 +151,11 @@ final class ProxyApiController
             return response()->json(['error' => 'malformed_payload_json'], 422);
         }
 
+        // Also allow discontinuity metadata embedded inside the signed raw payload JSON
+        if ($discontinuity === null && is_array($payload['discontinuity'] ?? null)) {
+            $discontinuity = $payload['discontinuity'];
+        }
+
         /** @var JsonResponse $response */
         $response = DB::transaction(function () use (
             $node,
@@ -144,6 +165,8 @@ final class ProxyApiController
             $chainHash,
             $rawPayloadJson,
             $signatureHeader,
+            $chainGeneration,
+            $discontinuity,
             $payload,
         ): JsonResponse {
             /** @var ProxyNode $lockedNode */
@@ -157,6 +180,8 @@ final class ProxyApiController
                 $chainHash,
                 $rawPayloadJson,
                 $signatureHeader,
+                $chainGeneration,
+                $discontinuity,
             );
 
             if ($verification['status'] === 'duplicate') {
@@ -164,6 +189,7 @@ final class ProxyApiController
                     'status' => 'already_acked',
                     'acked_seq' => $lockedNode->last_acked_seq,
                     'last_chain_hash' => $lockedNode->last_chain_hash,
+                    'chain_generation' => max(1, (int) ($lockedNode->chain_generation ?? 1)),
                 ], 200);
             }
 
@@ -176,19 +202,44 @@ final class ProxyApiController
                     'error' => $verification['status'],
                     'expected_seq' => $verification['expected_seq'],
                     'expected_prev_hash' => $lockedNode->last_chain_hash,
+                    'expected_chain_generation' => max(1, (int) ($lockedNode->chain_generation ?? 1)),
                 ], $httpCode);
+            }
+
+            if ($verification['status'] === 'ok_discontinuity' && is_array($discontinuity)) {
+                ProxyOfflineEvent::query()->create([
+                    'proxy_node_id' => $lockedNode->id,
+                    'event_type' => 'buffer_retention_pruned',
+                    'severity' => 'critical',
+                    'occurred_at' => $collectedAt,
+                    'message' => sprintf(
+                        'Local buffer pruned %d oldest cycles on proxy %s before seq #%d; sync resumed.',
+                        (int) ($discontinuity['dropped_count'] ?? 0),
+                        $lockedNode->site_code,
+                        $seq,
+                    ),
+                    'context' => $discontinuity,
+                ]);
             }
 
             /** @var list<array<string, mixed>> $samples */
             $samples = is_array($payload['samples'] ?? null) ? $payload['samples'] : [];
-
-            $appliedRrdUpdates = $this->applyTelemetrySamples($lockedNode, $samples);
-
-            /** @var list<array{device_map_id?: int|null, event_type: string, severity?: string, occurred_at: int, message: string, context?: array<string, mixed>}> $events */
+            /** @var list<array<string, mixed>> $events */
             $events = is_array($payload['events'] ?? null) ? $payload['events'] : [];
-            $appliedEvents = $events !== []
-                ? $this->alertSuppression->recordReplayedEvents($lockedNode, $events)
-                : 0;
+
+            $appliedRrdUpdates = 0;
+            $appliedEvents = 0;
+            $queued = false;
+
+            if (config('librenms-proxy.ingest_mode', 'sync') === 'queue') {
+                ApplyProxyBatchJob::dispatch($lockedNode->id, $seq, $samples, $events)
+                    ->onQueue((string) config('librenms-proxy.queue_name', 'default'));
+                $queued = true;
+            } else {
+                $res = $this->nativeSync->applyBatch($lockedNode, $samples, $events);
+                $appliedRrdUpdates = $res['applied_rrd_updates'];
+                $appliedEvents = $res['applied_events'];
+            }
 
             ProxyIngestBatch::query()->create([
                 'proxy_node_id' => $lockedNode->id,
@@ -210,11 +261,13 @@ final class ProxyApiController
             ])->save();
 
             return response()->json([
-                'status' => 'applied',
+                'status' => $queued ? 'queued' : 'applied',
                 'acked_seq' => $seq,
                 'last_chain_hash' => $verification['computed_chain_hash'],
+                'chain_generation' => max(1, (int) ($lockedNode->chain_generation ?? 1)),
                 'applied_rrd_updates' => $appliedRrdUpdates,
                 'applied_events' => $appliedEvents,
+                'discontinuity_acknowledged' => $verification['status'] === 'ok_discontinuity',
             ], 200);
         });
 
@@ -222,87 +275,32 @@ final class ProxyApiController
     }
 
     /**
-     * @param  list<array<string, mixed>>  $samples
+     * Decode standard JSON or `Content-Encoding: gzip` compressed JSON request bodies.
+     *
+     * @return array<string, mixed>|null
      */
-    private function applyTelemetrySamples(ProxyNode $node, array $samples): int
+    private function decodeEnvelope(Request $request): ?array
     {
-        $applied = 0;
-        $step = max(60, $node->poll_interval_sec);
-
-        /** @var array<string, bool> $allowedHosts */
-        $allowedHosts = array_fill_keys(
-            ProxyDeviceMap::query()
-                ->where('proxy_node_id', $node->id)
-                ->where('enabled', true)
-                ->pluck('logical_hostname')
-                ->all(),
-            true,
-        );
-
-        foreach ($samples as $sample) {
-            $logicalHost = (string) ($sample['logical_hostname'] ?? '');
-            $ts = (int) ($sample['ts'] ?? 0);
-
-            // Strict branch tenant isolation: never allow a proxy to write RRD/inventory for another branch's device
-            if ($logicalHost === '' || $ts <= 0 || ! isset($allowedHosts[$logicalHost])) {
-                continue;
+        $encoding = strtolower((string) $request->header('Content-Encoding', ''));
+        if ($encoding === 'gzip') {
+            $raw = $request->getContent();
+            if ($raw === '') {
+                return null;
             }
 
-            // Update detected OS / hardware / serial number if reported by edge agent
-            if (isset($sample['inventory']) && is_array($sample['inventory'])) {
-                $inv = $sample['inventory'];
-                ProxyDeviceMap::query()
-                    ->where('proxy_node_id', $node->id)
-                    ->where('logical_hostname', $logicalHost)
-                    ->update([
-                        'detected_os' => $inv['os'] ?? null,
-                        'detected_hardware' => $inv['hardware'] ?? null,
-                        'detected_serial' => $inv['serial'] ?? null,
-                    ]);
+            $decompressed = @gzdecode($raw);
+            if ($decompressed === false) {
+                return null;
             }
 
-            // Apply native LibreNMS 26.x ICMP perf RRD update (`icmp-perf.rrd`)
-            if (isset($sample['icmp']) && is_array($sample['icmp']) && array_key_exists('rtt_avg_ms', $sample['icmp'])) {
-                $avg = (float) $sample['icmp']['rtt_avg_ms'];
-                $min = (float) ($sample['icmp']['rtt_min_ms'] ?? $avg);
-                $max = (float) ($sample['icmp']['rtt_max_ms'] ?? $avg);
-                $xmt = (int) ($sample['icmp']['xmt'] ?? 2);
-                $lossPct = (float) ($sample['icmp']['packet_loss_pct'] ?? 0.0);
-                $rcv = isset($sample['icmp']['rcv'])
-                    ? (int) $sample['icmp']['rcv']
-                    : (int) round($xmt * max(0.0, min(100.0, 100.0 - $lossPct)) / 100.0);
+            $decoded = json_decode($decompressed, true);
 
-                $rrdPath = $this->rrdReplay->resolveRrdPath($logicalHost, 'icmp-perf.rrd');
-                $this->rrdReplay->ensureIcmpPerfRrd($rrdPath, $ts, $step, $step * 2);
-                $res = $this->rrdReplay->replaySamples(
-                    $rrdPath,
-                    [['ts' => $ts, 'values' => [$avg, $xmt, $rcv, $min, $max]]],
-                    RrdReplayService::ICMP_PERF_DS,
-                );
-                $applied += $res['applied'];
-            }
-
-            // Apply native LibreNMS 26.x IF-MIB 64-bit port counter updates via --template
-            if (isset($sample['ports']) && is_array($sample['ports'])) {
-                foreach ($sample['ports'] as $port) {
-                    if (! is_array($port) || ! isset($port['port_id'], $port['in_octets'], $port['out_octets'])) {
-                        continue;
-                    }
-
-                    $rrdFile = sprintf('port-id%d.rrd', (int) $port['port_id']);
-                    $rrdPath = $this->rrdReplay->resolveRrdPath($logicalHost, $rrdFile);
-                    $this->rrdReplay->ensurePortRrd($rrdPath, $ts, $step, $step * 2);
-                    $res = $this->rrdReplay->replaySamples(
-                        $rrdPath,
-                        [['ts' => $ts, 'values' => [(int) $port['in_octets'], (int) $port['out_octets']]]],
-                        ['INOCTETS', 'OUTOCTETS'],
-                    );
-                    $applied += $res['applied'];
-                }
-            }
+            return is_array($decoded) ? $decoded : null;
         }
 
-        return $applied;
+        $all = $request->all();
+
+        return $all !== [] ? $all : null;
     }
 
     private function resolveNode(Request $request): ProxyNode

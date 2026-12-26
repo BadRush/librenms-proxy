@@ -28,7 +28,7 @@ final class PluginHooksTest extends TestCase
 
         [$viewName, $data] = $hook->handle(ProxyServiceProvider::PLUGIN_NAME, []);
         self::assertSame('librenms-proxy::menu', $viewName);
-        self::assertSame('Edge Proxies', $data['title']);
+        self::assertSame('Proxies', $data['title']);
         self::assertIsString($data['url']);
 
         $rendered = trim(view($viewName, $data)->render());
@@ -65,7 +65,7 @@ final class PluginHooksTest extends TestCase
 
         $html = $view->render();
         self::assertStringContainsString('Branch Medan Micro', $html);
-        self::assertStringContainsString('SN-MDN-42', $html);
+        self::assertStringContainsString('192.168.1.1', $html);
     }
 
     public function test_settings_hook_returns_content_view_associative_array(): void
@@ -80,7 +80,7 @@ final class PluginHooksTest extends TestCase
         self::assertSame(180, $data['heartbeat_timeout_seconds']);
 
         $html = view((string) $data['content_view'], $data)->render();
-        self::assertStringContainsString('Dedicated Poller Group ID', $html);
+        self::assertStringContainsString('Proxy Settings', $html);
     }
 
     public function test_control_plane_web_routes_require_authentication_by_default(): void

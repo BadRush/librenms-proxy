@@ -23,6 +23,14 @@ type Batch struct {
 	PayloadRaw    string
 }
 
+// Discontinuity records an auditable gap caused when local retention pruning drops oldest batches.
+type Discontinuity struct {
+	Reason         string `json:"reason"`
+	DroppedFromSeq uint64 `json:"dropped_from_seq"`
+	DroppedToSeq   uint64 `json:"dropped_to_seq"`
+	DroppedCount   int64  `json:"dropped_count"`
+}
+
 // Queue provides a crash-safe SQLite WAL FIFO ring buffer for store-and-forward polling.
 type Queue struct {
 	db            *sql.DB
@@ -70,10 +78,14 @@ func (q *Queue) migrate() error {
 	const schema = `
 	CREATE TABLE IF NOT EXISTS proxy_state (
 		id INTEGER PRIMARY KEY CHECK (id = 1),
+		chain_generation INTEGER NOT NULL DEFAULT 1,
 		last_seq INTEGER NOT NULL DEFAULT 0,
 		last_chain_hash TEXT NOT NULL,
 		manifest_version INTEGER NOT NULL DEFAULT 0,
-		manifest_json TEXT NOT NULL DEFAULT ''
+		manifest_json TEXT NOT NULL DEFAULT '',
+		pruned_from_seq INTEGER NOT NULL DEFAULT 0,
+		pruned_to_seq INTEGER NOT NULL DEFAULT 0,
+		pruned_count INTEGER NOT NULL DEFAULT 0
 	);
 
 	CREATE TABLE IF NOT EXISTS queued_batches (
@@ -93,8 +105,18 @@ func (q *Queue) migrate() error {
 		return fmt.Errorf("migrate sqlite schema: %w", err)
 	}
 
+	// Safe additive migrations for pre-existing Fase 0 SQLite files
+	for _, alter := range []string{
+		`ALTER TABLE proxy_state ADD COLUMN chain_generation INTEGER NOT NULL DEFAULT 1`,
+		`ALTER TABLE proxy_state ADD COLUMN pruned_from_seq INTEGER NOT NULL DEFAULT 0`,
+		`ALTER TABLE proxy_state ADD COLUMN pruned_to_seq INTEGER NOT NULL DEFAULT 0`,
+		`ALTER TABLE proxy_state ADD COLUMN pruned_count INTEGER NOT NULL DEFAULT 0`,
+	} {
+		_, _ = q.db.Exec(alter)
+	}
+
 	_, err := q.db.Exec(
-		`INSERT OR IGNORE INTO proxy_state (id, last_seq, last_chain_hash) VALUES (1, 0, ?)`,
+		`INSERT OR IGNORE INTO proxy_state (id, chain_generation, last_seq, last_chain_hash) VALUES (1, 1, 0, ?)`,
 		crypto.GenesisHash,
 	)
 	if err != nil {
@@ -106,6 +128,69 @@ func (q *Queue) migrate() error {
 // Close closes the underlying SQLite database cleanly.
 func (q *Queue) Close() error {
 	return q.db.Close()
+}
+
+// ChainGeneration returns the current local chain generation epoch.
+func (q *Queue) ChainGeneration(ctx context.Context) (uint64, error) {
+	var gen uint64
+	if err := q.db.QueryRowContext(ctx, `SELECT chain_generation FROM proxy_state WHERE id = 1`).Scan(&gen); err != nil {
+		return 1, err
+	}
+	if gen == 0 {
+		return 1, nil
+	}
+	return gen, nil
+}
+
+// ResetChain resets the local sequence and hash anchor for a new chain_generation (e.g. after Central Re-sync).
+func (q *Queue) ResetChain(ctx context.Context, newGeneration uint64) error {
+	if newGeneration == 0 {
+		newGeneration = 1
+	}
+	tx, err := q.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if _, err := tx.ExecContext(ctx, `DELETE FROM queued_batches`); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE proxy_state
+		SET chain_generation = ?, last_seq = 0, last_chain_hash = ?, pruned_from_seq = 0, pruned_to_seq = 0, pruned_count = 0
+		WHERE id = 1
+	`, newGeneration, crypto.GenesisHash); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// PendingDiscontinuity returns a Discontinuity checkpoint if retention pruning dropped un-acked batches.
+func (q *Queue) PendingDiscontinuity(ctx context.Context) (*Discontinuity, error) {
+	var fromSeq, toSeq uint64
+	var count int64
+	err := q.db.QueryRowContext(ctx, `
+		SELECT pruned_from_seq, pruned_to_seq, pruned_count FROM proxy_state WHERE id = 1
+	`).Scan(&fromSeq, &toSeq, &count)
+	if err != nil {
+		return nil, err
+	}
+	if count <= 0 || toSeq == 0 {
+		return nil, nil
+	}
+	return &Discontinuity{
+		Reason:         "retention_pruned",
+		DroppedFromSeq: fromSeq,
+		DroppedToSeq:   toSeq,
+		DroppedCount:   count,
+	}, nil
+}
+
+// ClearDiscontinuity resets pending discontinuity counters once Central acknowledges the post-gap batch.
+func (q *Queue) ClearDiscontinuity(ctx context.Context) error {
+	_, err := q.db.ExecContext(ctx, `UPDATE proxy_state SET pruned_from_seq = 0, pruned_to_seq = 0, pruned_count = 0 WHERE id = 1`)
+	return err
 }
 
 // Enqueue signs and appends a new telemetry batch atomically to the FIFO tail.
@@ -230,21 +315,65 @@ func (q *Queue) LoadManifest(ctx context.Context) (int, string, error) {
 	return version, raw, err
 }
 
+// PruneOldest removes the oldest n batches and records an auditable discontinuity marker.
+func (q *Queue) PruneOldest(ctx context.Context, n int) (int64, error) {
+	if n <= 0 {
+		return 0, nil
+	}
+
+	var minSeq, maxSeq sql.NullInt64
+	var cnt int64
+	err := q.db.QueryRowContext(ctx, `
+		SELECT MIN(seq), MAX(seq), COUNT(*) FROM (
+			SELECT seq FROM queued_batches ORDER BY seq ASC LIMIT ?
+		)
+	`, n).Scan(&minSeq, &maxSeq, &cnt)
+	if err != nil || cnt == 0 || !minSeq.Valid || !maxSeq.Valid {
+		return 0, err
+	}
+
+	if _, err := q.db.ExecContext(ctx, `DELETE FROM queued_batches WHERE seq <= ?`, maxSeq.Int64); err != nil {
+		return 0, err
+	}
+
+	_, err = q.db.ExecContext(ctx, `
+		UPDATE proxy_state
+		SET pruned_from_seq = CASE WHEN pruned_from_seq = 0 THEN ? ELSE MIN(pruned_from_seq, ?) END,
+		    pruned_to_seq = MAX(pruned_to_seq, ?),
+		    pruned_count = pruned_count + ?
+		WHERE id = 1
+	`, minSeq.Int64, minSeq.Int64, maxSeq.Int64, cnt)
+	_, _ = q.db.ExecContext(ctx, `PRAGMA incremental_vacuum(64)`)
+	_, _ = q.db.ExecContext(ctx, `PRAGMA wal_checkpoint(TRUNCATE)`)
+
+	return cnt, err
+}
+
 func (q *Queue) enforceRetention(ctx context.Context) error {
 	cutoff := time.Now().Add(-time.Duration(q.retentionDays) * 24 * time.Hour).Unix()
-	if _, err := q.db.ExecContext(ctx, `DELETE FROM queued_batches WHERE collected_at < ?`, cutoff); err != nil {
-		return err
+
+	var minSeq, maxSeq sql.NullInt64
+	var expiredCnt int64
+	if err := q.db.QueryRowContext(ctx, `SELECT MIN(seq), MAX(seq), COUNT(*) FROM queued_batches WHERE collected_at < ?`, cutoff).Scan(&minSeq, &maxSeq, &expiredCnt); err == nil && expiredCnt > 0 && minSeq.Valid && maxSeq.Valid {
+		if _, err := q.db.ExecContext(ctx, `DELETE FROM queued_batches WHERE seq <= ?`, maxSeq.Int64); err != nil {
+			return err
+		}
+		_, _ = q.db.ExecContext(ctx, `
+			UPDATE proxy_state
+			SET pruned_from_seq = CASE WHEN pruned_from_seq = 0 THEN ? ELSE MIN(pruned_from_seq, ?) END,
+			    pruned_to_seq = MAX(pruned_to_seq, ?),
+			    pruned_count = pruned_count + ?
+			WHERE id = 1
+		`, minSeq.Int64, minSeq.Int64, maxSeq.Int64, expiredCnt)
 	}
 
 	if q.SizeBytes() > q.maxDiskBytes {
-		// Ring buffer protection: prune oldest 10% of queued rows and reclaim freed pages
-		_, _ = q.db.ExecContext(ctx, `
-			DELETE FROM queued_batches WHERE seq IN (
-				SELECT seq FROM queued_batches ORDER BY seq ASC LIMIT MAX(1, (SELECT COUNT(*) / 10 FROM queued_batches))
-			)
-		`)
-		_, _ = q.db.ExecContext(ctx, `PRAGMA incremental_vacuum(64)`)
-		_, _ = q.db.ExecContext(ctx, `PRAGMA wal_checkpoint(TRUNCATE)`)
+		total, _ := q.Count(ctx)
+		pruneN := total / 10
+		if pruneN < 1 {
+			pruneN = 1
+		}
+		_, _ = q.PruneOldest(ctx, pruneN)
 	}
 	return nil
 }

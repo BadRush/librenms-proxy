@@ -7,6 +7,8 @@ namespace BadRush\Proxy\Services;
 use BadRush\Proxy\Models\ProxyDeviceMap;
 use BadRush\Proxy\Models\ProxyNode;
 use Illuminate\Database\Eloquent\Collection;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Schema;
 
 final class ManifestCompiler
 {
@@ -64,9 +66,81 @@ final class ManifestCompiler
             ->orderBy('id')
             ->get();
 
+        $hasPorts = Schema::hasTable('ports');
+        $hasProcessors = Schema::hasTable('processors');
+        $hasMempools = Schema::hasTable('mempools');
+        $hasSensors = Schema::hasTable('sensors');
+
         $devices = $maps
-            ->map(function (ProxyDeviceMap $map): array {
+            ->map(function (ProxyDeviceMap $map) use ($hasPorts, $hasProcessors, $hasMempools, $hasSensors): array {
                 $profile = $map->snmp_profile ?? [];
+                $ports = is_array($profile['ports'] ?? null) ? $profile['ports'] : [];
+                $processors = is_array($profile['processors'] ?? null) ? $profile['processors'] : [];
+                $mempools = is_array($profile['mempools'] ?? null) ? $profile['mempools'] : [];
+                $sensors = is_array($profile['sensors'] ?? null) ? $profile['sensors'] : [];
+
+                if ($map->device_id !== null) {
+                    if ($ports === [] && $hasPorts) {
+                        $ports = DB::table('ports')
+                            ->where('device_id', $map->device_id)
+                            ->where('deleted', 0)
+                            ->where('disabled', 0)
+                            ->orderBy('ifIndex')
+                            ->get(['port_id', 'ifIndex'])
+                            ->map(static fn (object $p): array => [
+                                'port_id' => (int) $p->port_id,
+                                'if_index' => (int) $p->ifIndex,
+                            ])
+                            ->all();
+                    }
+
+                    if ($processors === [] && $hasProcessors) {
+                        $processors = DB::table('processors')
+                            ->where('device_id', $map->device_id)
+                            ->orderBy('processor_id')
+                            ->get(['processor_id', 'processor_type', 'processor_index', 'processor_oid', 'processor_precision'])
+                            ->map(static fn (object $p): array => [
+                                'processor_id' => (int) $p->processor_id,
+                                'type' => (string) $p->processor_type,
+                                'index' => (string) $p->processor_index,
+                                'oid' => (string) $p->processor_oid,
+                                'precision' => max(1, (int) ($p->processor_precision ?? 1)),
+                            ])
+                            ->all();
+                    }
+
+                    if ($mempools === [] && $hasMempools) {
+                        $mempools = DB::table('mempools')
+                            ->where('device_id', $map->device_id)
+                            ->orderBy('mempool_id')
+                            ->get(['mempool_id', 'mempool_type', 'mempool_class', 'mempool_index', 'mempool_precision'])
+                            ->map(static fn (object $m): array => [
+                                'mempool_id' => (int) $m->mempool_id,
+                                'type' => (string) $m->mempool_type,
+                                'class' => (string) ($m->mempool_class ?? 'system'),
+                                'index' => (string) $m->mempool_index,
+                                'precision' => max(1, (int) ($m->mempool_precision ?? 1)),
+                            ])
+                            ->all();
+                    }
+
+                    if ($sensors === [] && $hasSensors) {
+                        $sensors = DB::table('sensors')
+                            ->where('device_id', $map->device_id)
+                            ->orderBy('sensor_id')
+                            ->get(['sensor_id', 'sensor_class', 'sensor_type', 'sensor_index', 'sensor_oid', 'sensor_divisor', 'sensor_multiplier'])
+                            ->map(static fn (object $s): array => [
+                                'sensor_id' => (int) $s->sensor_id,
+                                'class' => (string) $s->sensor_class,
+                                'type' => (string) $s->sensor_type,
+                                'index' => (string) $s->sensor_index,
+                                'oid' => (string) $s->sensor_oid,
+                                'divisor' => (float) ($s->sensor_divisor ?: 1),
+                                'multiplier' => (float) ($s->sensor_multiplier ?: 1),
+                            ])
+                            ->all();
+                    }
+                }
 
                 return [
                     'device_map_id' => $map->id,
@@ -78,10 +152,10 @@ final class ManifestCompiler
                     'icmp_enabled' => $map->icmp_enabled,
                     'os_sn_probe_enabled' => $map->os_sn_probe_enabled,
                     'credentials' => $profile['credentials'] ?? [],
-                    'ports' => $profile['ports'] ?? [],
-                    'processors' => $profile['processors'] ?? [],
-                    'mempools' => $profile['mempools'] ?? [],
-                    'sensors' => $profile['sensors'] ?? [],
+                    'ports' => $ports,
+                    'processors' => $processors,
+                    'mempools' => $mempools,
+                    'sensors' => $sensors,
                 ];
             })
             ->values()
@@ -92,6 +166,7 @@ final class ManifestCompiler
             'proxy_uuid' => $node->proxy_uuid,
             'site_code' => $node->site_code,
             'tier' => $node->tier,
+            'chain_generation' => max(1, (int) ($node->chain_generation ?? 1)),
             'manifest_version' => $node->manifest_version,
             'poll_interval_sec' => $node->poll_interval_sec,
             'buffer_policy' => [

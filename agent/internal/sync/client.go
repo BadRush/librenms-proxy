@@ -2,11 +2,13 @@ package sync
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
 	"crypto/tls"
 	"encoding/json"
 	"fmt"
 	"io"
+	"math/rand/v2"
 	"net/http"
 	"strconv"
 	"strings"
@@ -18,12 +20,16 @@ import (
 
 // Client manages outbound-only HTTPS/TLS 1.3 communication with Central LibreNMS Plugin API.
 type Client struct {
-	BaseURL      string
-	ProxyUUID    string
-	BearerToken  string
-	AgentVersion string
-	HTTP         *http.Client
-	Queue        *storage.Queue
+	BaseURL            string
+	ProxyUUID          string
+	BearerToken        string
+	AgentVersion       string
+	UseGzip            bool
+	ReconnectJitterMax time.Duration
+	HTTP               *http.Client
+	Queue              *storage.Queue
+
+	wasOffline bool
 }
 
 type HeartbeatResponse struct {
@@ -32,19 +38,22 @@ type HeartbeatResponse struct {
 	ClockSkewSec    int    `json:"clock_skew_sec"`
 	ClockStatus     string `json:"clock_status"`
 	Recovered       bool   `json:"recovered"`
+	ChainGeneration uint64 `json:"chain_generation"`
 	ManifestVersion int    `json:"manifest_version"`
 	LastAckedSeq    uint64 `json:"last_acked_seq"`
 	LastChainHash   string `json:"last_chain_hash"`
 }
 
 type IngestResponse struct {
-	Status        string `json:"status"`
-	AckedSeq      uint64 `json:"acked_seq"`
-	LastChainHash string `json:"last_chain_hash"`
-	Error         string `json:"error,omitempty"`
+	Status                    string `json:"status"`
+	AckedSeq                  uint64 `json:"acked_seq"`
+	LastChainHash             string `json:"last_chain_hash"`
+	ChainGeneration           uint64 `json:"chain_generation,omitempty"`
+	DiscontinuityAcknowledged bool   `json:"discontinuity_acknowledged,omitempty"`
+	Error                     string `json:"error,omitempty"`
 }
 
-// NewClient constructs a TLS 1.3 hardened outbound HTTP client.
+// NewClient constructs a TLS 1.3 hardened outbound HTTP client with gzip ingest and reconnect jitter.
 func NewClient(baseURL, proxyUUID, bearerToken, version string, queue *storage.Queue) *Client {
 	transport := &http.Transport{
 		TLSClientConfig: &tls.Config{
@@ -56,10 +65,12 @@ func NewClient(baseURL, proxyUUID, bearerToken, version string, queue *storage.Q
 	}
 
 	return &Client{
-		BaseURL:      strings.TrimRight(baseURL, "/"),
-		ProxyUUID:    proxyUUID,
-		BearerToken:  bearerToken,
-		AgentVersion: version,
+		BaseURL:            strings.TrimRight(baseURL, "/"),
+		ProxyUUID:          proxyUUID,
+		BearerToken:        bearerToken,
+		AgentVersion:       version,
+		UseGzip:            true,
+		ReconnectJitterMax: 60 * time.Second,
 		HTTP: &http.Client{
 			Transport: transport,
 			Timeout:   15 * time.Second,
@@ -88,19 +99,29 @@ func (c *Client) Heartbeat(ctx context.Context) (*HeartbeatResponse, error) {
 
 	resp, err := c.HTTP.Do(req)
 	if err != nil {
+		c.wasOffline = true
 		return nil, err
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
+		c.wasOffline = true
 		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
 		return nil, fmt.Errorf("heartbeat HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(raw)))
 	}
 
 	var hb HeartbeatResponse
-	if err := json.NewDecoder(resp.Body).Decode(&hb); err != nil {
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&hb); err != nil {
 		return nil, err
 	}
+
+	// Automatically synchronize local chain_generation if Central admin triggered Re-sync Proxy
+	if hb.ChainGeneration > 0 {
+		if localGen, gErr := c.Queue.ChainGeneration(ctx); gErr == nil && hb.ChainGeneration > localGen {
+			_ = c.Queue.ResetChain(ctx, hb.ChainGeneration)
+		}
+	}
+
 	return &hb, nil
 }
 
@@ -165,10 +186,19 @@ func (c *Client) RefreshManifest(ctx context.Context) (*poller.Manifest, bool, e
 }
 
 // DrainFIFO streams queued batches in strict ascending seq order until the buffer is empty
-// or Central becomes unreachable. Never skips ahead of an unacknowledged batch!
+// or Central becomes unreachable. Applies reconnect jitter after WAN recovery to protect Central.
 func (c *Client) DrainFIFO(ctx context.Context, maxPerPass int) (int, error) {
 	if maxPerPass <= 0 {
 		maxPerPass = 100
+	}
+
+	if c.wasOffline && c.ReconnectJitterMax > 0 {
+		jitter := 5*time.Second + time.Duration(rand.Int64N(int64(c.ReconnectJitterMax)))
+		select {
+		case <-ctx.Done():
+			return 0, ctx.Err()
+		case <-time.After(jitter):
+		}
 	}
 
 	replayed := 0
@@ -178,16 +208,23 @@ func (c *Client) DrainFIFO(ctx context.Context, maxPerPass int) (int, error) {
 			return replayed, err
 		}
 		if len(batches) == 0 {
+			c.wasOffline = false
 			return replayed, nil
 		}
 
 		for _, b := range batches {
-			ackedSeq, err := c.pushBatch(ctx, b)
+			discontinuity, _ := c.Queue.PendingDiscontinuity(ctx)
+			ackedSeq, clearDisc, err := c.pushBatch(ctx, b, discontinuity)
 			if err != nil {
+				c.wasOffline = true
 				return replayed, err
 			}
+			c.wasOffline = false
 			if err := c.Queue.Ack(ctx, ackedSeq); err != nil {
 				return replayed, err
+			}
+			if clearDisc {
+				_ = c.Queue.ClearDiscontinuity(ctx)
 			}
 			replayed++
 			if replayed >= maxPerPass {
@@ -199,30 +236,55 @@ func (c *Client) DrainFIFO(ctx context.Context, maxPerPass int) (int, error) {
 	return replayed, nil
 }
 
-func (c *Client) pushBatch(ctx context.Context, b storage.Batch) (uint64, error) {
-	envelope, err := json.Marshal(map[string]any{
-		"seq":          b.Seq,
-		"collected_at": b.CollectedAt,
-		"prev_hash":    b.PrevHash,
-		"chain_hash":   b.ChainHash,
-		"payload_raw":  b.PayloadRaw,
-	})
-	if err != nil {
-		return 0, err
+func (c *Client) pushBatch(ctx context.Context, b storage.Batch, discontinuity *storage.Discontinuity) (uint64, bool, error) {
+	chainGen, _ := c.Queue.ChainGeneration(ctx)
+
+	bodyMap := map[string]any{
+		"seq":              b.Seq,
+		"chain_generation": chainGen,
+		"collected_at":     b.CollectedAt,
+		"prev_hash":        b.PrevHash,
+		"chain_hash":       b.ChainHash,
+		"payload_raw":      b.PayloadRaw,
+	}
+	if discontinuity != nil {
+		bodyMap["discontinuity"] = discontinuity
 	}
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.BaseURL+"/api/proxy/v1/ingest", bytes.NewReader(envelope))
+	envelope, err := json.Marshal(bodyMap)
 	if err != nil {
-		return 0, err
+		return 0, false, err
+	}
+
+	var reqBody []byte = envelope
+	if c.UseGzip {
+		var buf bytes.Buffer
+		gz := gzip.NewWriter(&buf)
+		if _, err := gz.Write(envelope); err != nil {
+			return 0, false, err
+		}
+		if err := gz.Close(); err != nil {
+			return 0, false, err
+		}
+		reqBody = buf.Bytes()
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.BaseURL+"/api/proxy/v1/ingest", bytes.NewReader(reqBody))
+	if err != nil {
+		return 0, false, err
 	}
 	c.setCommonHeaders(req)
+	if c.UseGzip {
+		req.Header.Set("Content-Encoding", "gzip")
+	}
 	req.Header.Set("X-Proxy-Timestamp", strconv.FormatInt(time.Now().Unix(), 10))
 	req.Header.Set("X-Proxy-Seq", strconv.FormatUint(b.Seq, 10))
+	req.Header.Set("X-Proxy-Chain-Gen", strconv.FormatUint(chainGen, 10))
 	req.Header.Set("X-Proxy-Signature", b.Signature)
 
 	resp, err := c.HTTP.Do(req)
 	if err != nil {
-		return 0, err
+		return 0, false, err
 	}
 	defer resp.Body.Close()
 
@@ -230,13 +292,14 @@ func (c *Client) pushBatch(ctx context.Context, b storage.Batch) (uint64, error)
 	_ = json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&ir)
 
 	if resp.StatusCode != http.StatusOK {
-		return 0, fmt.Errorf("ingest seq=%d HTTP %d (%s)", b.Seq, resp.StatusCode, ir.Error)
+		return 0, false, fmt.Errorf("ingest seq=%d HTTP %d (%s)", b.Seq, resp.StatusCode, ir.Error)
 	}
 
-	if ir.AckedSeq == 0 {
-		return b.Seq, nil
+	acked := ir.AckedSeq
+	if acked == 0 {
+		acked = b.Seq
 	}
-	return ir.AckedSeq, nil
+	return acked, discontinuity != nil || ir.DiscontinuityAcknowledged, nil
 }
 
 func (c *Client) setCommonHeaders(req *http.Request) {

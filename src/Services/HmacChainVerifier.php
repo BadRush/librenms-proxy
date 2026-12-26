@@ -31,9 +31,14 @@ final class HmacChainVerifier
     }
 
     /**
+     * Verify HMAC-SHA256 hash-chain, monotonic sequence, chain_generation, and optional
+     * signed discontinuity checkpoint (`retention_pruned`) so offline periods exceeding
+     * local retention never cause a permanent 409 deadlock while keeping gaps 100% auditable.
+     *
+     * @param  array<string, mixed>|null  $discontinuity
      * @return array{
      *     valid: bool,
-     *     status: 'ok'|'duplicate'|'out_of_order'|'invalid_prev_hash'|'invalid_chain_hash'|'invalid_signature',
+     *     status: 'ok'|'ok_discontinuity'|'duplicate'|'out_of_order'|'invalid_prev_hash'|'invalid_chain_hash'|'invalid_signature'|'chain_generation_mismatch',
      *     expected_seq: int,
      *     computed_payload_sha256: string,
      *     computed_chain_hash: string
@@ -47,6 +52,8 @@ final class HmacChainVerifier
         string $providedChainHash,
         string $rawPayloadJson,
         string $providedSignatureHeader,
+        ?int $chainGeneration = null,
+        ?array $discontinuity = null,
     ): array {
         $payloadSha256 = $this->computePayloadHash($rawPayloadJson);
         $computedChainHash = $this->computeChainHash(
@@ -83,10 +90,32 @@ final class HmacChainVerifier
             ];
         }
 
+        $nodeGen = max(1, (int) ($node->chain_generation ?? 1));
+        if ($chainGeneration !== null && $chainGeneration !== $nodeGen) {
+            return [
+                'valid' => false,
+                'status' => 'chain_generation_mismatch',
+                'expected_seq' => $node->last_acked_seq + 1,
+                'computed_payload_sha256' => $payloadSha256,
+                'computed_chain_hash' => $computedChainHash,
+            ];
+        }
+
         if ($seq <= $node->last_acked_seq) {
             return [
                 'valid' => true,
                 'status' => 'duplicate',
+                'expected_seq' => $node->last_acked_seq + 1,
+                'computed_payload_sha256' => $payloadSha256,
+                'computed_chain_hash' => $computedChainHash,
+            ];
+        }
+
+        // Signed discontinuity recovery when local SQLite WAL ring-buffer pruned batches > retention_days
+        if ($seq > $node->last_acked_seq + 1 && $this->isValidRetentionDiscontinuity($node, $seq, $discontinuity)) {
+            return [
+                'valid' => true,
+                'status' => 'ok_discontinuity',
                 'expected_seq' => $node->last_acked_seq + 1,
                 'computed_payload_sha256' => $payloadSha256,
                 'computed_chain_hash' => $computedChainHash,
@@ -120,6 +149,25 @@ final class HmacChainVerifier
             'computed_payload_sha256' => $payloadSha256,
             'computed_chain_hash' => $computedChainHash,
         ];
+    }
+
+    /**
+     * @param  array<string, mixed>|null  $discontinuity
+     */
+    private function isValidRetentionDiscontinuity(ProxyNode $node, int $seq, ?array $discontinuity): bool
+    {
+        if (! is_array($discontinuity)) {
+            return false;
+        }
+
+        $reason = is_string($discontinuity['reason'] ?? null) ? $discontinuity['reason'] : '';
+        $droppedTo = is_numeric($discontinuity['dropped_to_seq'] ?? null) ? (int) $discontinuity['dropped_to_seq'] : 0;
+        $droppedCount = is_numeric($discontinuity['dropped_count'] ?? null) ? (int) $discontinuity['dropped_count'] : 0;
+
+        return $reason === 'retention_pruned'
+            && $droppedCount > 0
+            && $droppedTo >= $node->last_acked_seq + 1
+            && $droppedTo === $seq - 1;
     }
 
     /**

@@ -1,6 +1,12 @@
 package poller
 
-import "testing"
+import (
+	"context"
+	"testing"
+	"time"
+
+	"github.com/gosnmp/gosnmp"
+)
 
 func TestParsePingOutput(t *testing.T) {
 	tests := []struct {
@@ -88,5 +94,102 @@ func TestDetectOSFromDescr(t *testing.T) {
 		if got := detectOSFromDescr(descr); got != want {
 			t.Fatalf("detectOSFromDescr(%q) = %q, want %q", descr, got, want)
 		}
+	}
+}
+
+func TestBuildSNMPClientV2cAndV3(t *testing.T) {
+	v3Dev := DeviceTarget{
+		TargetIP:    "192.168.1.1",
+		SNMPPort:    161,
+		SNMPVersion: "v3",
+		Credentials: SNMPCreds{
+			Username:  "noc-v3",
+			AuthLevel: "authPriv",
+			AuthProto: "SHA256",
+			AuthPass:  "auth-secret",
+			PrivProto: "AES256",
+			PrivPass:  "priv-secret",
+		},
+	}
+
+	c3 := BuildSNMPClient(v3Dev, 2*time.Second)
+	if c3.Version != gosnmp.Version3 || c3.MsgFlags != gosnmp.AuthPriv {
+		t.Fatalf("expected SNMPv3 AuthPriv, got ver=%v flags=%v", c3.Version, c3.MsgFlags)
+	}
+	usm, ok := c3.SecurityParameters.(*gosnmp.UsmSecurityParameters)
+	if !ok || usm.UserName != "noc-v3" || usm.AuthenticationProtocol != gosnmp.SHA256 || usm.PrivacyProtocol != gosnmp.AES256 {
+		t.Fatalf("unexpected USM params: %+v", usm)
+	}
+
+	v2Dev := DeviceTarget{TargetIP: "10.0.0.1", SNMPVersion: "v2c", Credentials: SNMPCreds{Community: "ro-site"}}
+	c2 := BuildSNMPClient(v2Dev, 0)
+	if c2.Version != gosnmp.Version2c || c2.Community != "ro-site" || c2.Port != 161 {
+		t.Fatalf("unexpected SNMPv2c client: ver=%v comm=%s port=%d", c2.Version, c2.Community, c2.Port)
+	}
+}
+
+func TestConcurrentWorkerPoolAndStateTransitions(t *testing.T) {
+	c := NewEdgeCollectorWithWorkers(2*time.Second, 4)
+
+	reachableState := map[string]bool{
+		"br-a-rtr01": true,
+		"br-a-sw01":  false, // starts down
+		"br-a-sw02":  true,
+	}
+
+	c.probeDeviceFn = func(_ context.Context, dev DeviceTarget, now int64) (DeviceSample, bool) {
+		up := reachableState[dev.LogicalHostname]
+		status := 0
+		if up {
+			status = 1
+		}
+		return DeviceSample{
+			LogicalHostname: dev.LogicalHostname,
+			Timestamp:       now,
+			ICMP:            &ICMPSample{Status: status, RTTAvgMs: 2.5},
+		}, up
+	}
+
+	manifest := Manifest{
+		Tier: "micro",
+		Devices: []DeviceTarget{
+			{DeviceMapID: 1, LogicalHostname: "br-a-rtr01", TargetIP: "192.168.1.1", ICMPEnabled: true},
+			{DeviceMapID: 2, LogicalHostname: "br-a-sw01", TargetIP: "192.168.1.2", ICMPEnabled: true},
+			{DeviceMapID: 3, LogicalHostname: "br-a-sw02", TargetIP: "192.168.1.3", ICMPEnabled: true},
+		},
+	}
+
+	// Cycle 1: sw01 down -> 1 device_down_offline event; deterministic sample order preserved
+	p1, err := c.PollAll(context.Background(), manifest, 1000)
+	if err != nil {
+		t.Fatalf("poll 1: %v", err)
+	}
+	if len(p1.Samples) != 3 || p1.Samples[0].LogicalHostname != "br-a-rtr01" || p1.Samples[2].LogicalHostname != "br-a-sw02" {
+		t.Fatalf("sample order not deterministic: %+v", p1.Samples)
+	}
+	if len(p1.Events) != 1 || p1.Events[0].EventType != "device_down_offline" {
+		t.Fatalf("expected 1 device_down_offline, got %+v", p1.Events)
+	}
+
+	// Cycle 2: sw01 still down -> 0 duplicate events!
+	p2, _ := c.PollAll(context.Background(), manifest, 1300)
+	if len(p2.Events) != 0 {
+		t.Fatalf("expected 0 duplicate down events, got %+v", p2.Events)
+	}
+
+	// Cycle 3: sw01 recovers -> 1 device_up_offline event!
+	reachableState["br-a-sw01"] = true
+	p3, _ := c.PollAll(context.Background(), manifest, 1600)
+	if len(p3.Events) != 1 || p3.Events[0].EventType != "device_up_offline" {
+		t.Fatalf("expected 1 device_up_offline on recovery, got %+v", p3.Events)
+	}
+}
+
+func TestScaleSensorValue(t *testing.T) {
+	if got := ScaleSensorValue(425, 1, 10); got != 42.5 {
+		t.Fatalf("expected 42.5, got %v", got)
+	}
+	if got := ScaleSensorValue(10, 0, 0); got != 10 {
+		t.Fatalf("expected zero divisor/multiplier fallback to 10, got %v", got)
 	}
 }

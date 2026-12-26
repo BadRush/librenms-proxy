@@ -14,10 +14,12 @@ use Illuminate\Support\Carbon;
  * @property string $name
  * @property string $site_code
  * @property string $tier
+ * @property int|null $poller_group_id
  * @property string $token_hash
  * @property string|null $previous_token_hash
  * @property Carbon|null $token_grace_until
  * @property string $signing_secret
+ * @property int $chain_generation
  * @property int $last_acked_seq
  * @property string $last_chain_hash
  * @property int $manifest_version
@@ -26,6 +28,7 @@ use Illuminate\Support\Carbon;
  * @property int $max_disk_mb
  * @property string $status
  * @property bool $alerts_suppressed
+ * @property int|null $active_alert_schedule_id
  * @property int $queued_batches
  * @property int $sqlite_bytes
  * @property int $last_clock_skew_sec
@@ -44,10 +47,12 @@ class ProxyNode extends Model
         'name',
         'site_code',
         'tier',
+        'poller_group_id',
         'token_hash',
         'previous_token_hash',
         'token_grace_until',
         'signing_secret',
+        'chain_generation',
         'last_acked_seq',
         'last_chain_hash',
         'manifest_version',
@@ -56,6 +61,7 @@ class ProxyNode extends Model
         'max_disk_mb',
         'status',
         'alerts_suppressed',
+        'active_alert_schedule_id',
         'queued_batches',
         'sqlite_bytes',
         'last_clock_skew_sec',
@@ -76,13 +82,16 @@ class ProxyNode extends Model
     protected function casts(): array
     {
         return [
+            'poller_group_id' => 'integer',
             'signing_secret' => 'encrypted',
+            'chain_generation' => 'integer',
             'last_acked_seq' => 'integer',
             'manifest_version' => 'integer',
             'poll_interval_sec' => 'integer',
             'retention_days' => 'integer',
             'max_disk_mb' => 'integer',
             'alerts_suppressed' => 'boolean',
+            'active_alert_schedule_id' => 'integer',
             'queued_batches' => 'integer',
             'sqlite_bytes' => 'integer',
             'last_clock_skew_sec' => 'integer',

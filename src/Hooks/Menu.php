@@ -32,7 +32,7 @@ final class Menu implements MenuEntryHook
         return [
             "{$pluginName}::menu",
             [
-                'title' => 'Edge Proxies',
+                'title' => 'Proxies',
                 'url' => route('librenms-proxy.dashboard'),
                 'settings' => $settings,
             ],

@@ -1,57 +1,560 @@
-<!DOCTYPE html>
-<html lang="id">
-<head>
-    <meta charset="utf-8">
-    <title>LibreNMS Edge Proxies</title>
-</head>
-<body>
-    <h1>LibreNMS Edge Proxy Control Plane</h1>
-    <p>Dedicated Poller Group ID: <strong>{{ $pollerGroupId }}</strong></p>
+@extends(view()->exists('layouts.librenmsv1') ? 'layouts.librenmsv1' : 'librenms-proxy::layouts.standalone')
 
-    @if (session('provisioned_proxy'))
-        <div>
-            <h2>Proxy Provisioned (Simpan Token & Signing Secret Sekali Ini Saja)</h2>
-            <pre>{{ json_encode(session('provisioned_proxy'), JSON_PRETTY_PRINT) }}</pre>
+@section('title', 'Proxies')
+
+@section('content')
+<div class="container-fluid" style="padding: 15px 20px;">
+
+    @if ($errors->any())
+        <div class="alert alert-danger" style="margin-bottom: 14px;">
+            <ul style="margin: 0; padding-left: 18px;">
+                @foreach ($errors->all() as $error)
+                    <li>{{ $error }}</li>
+                @endforeach
+            </ul>
         </div>
     @endif
 
-    <h2>Registered Branch Proxies ({{ $nodes->count() }})</h2>
-    <table>
-        <thead>
-            <tr>
-                <th>Site</th>
-                <th>Name</th>
-                <th>Tier</th>
-                <th>Status</th>
-                <th>Alerts Suppressed</th>
-                <th>Devices</th>
-                <th>Queued Batches</th>
-                <th>Last Acked Seq</th>
-                <th>Clock Skew</th>
-            </tr>
-        </thead>
-        <tbody>
-            @foreach ($nodes as $node)
-                <tr>
-                    <td>{{ $node->site_code }}</td>
-                    <td>{{ $node->name }}</td>
-                    <td>{{ $node->tier }}</td>
-                    <td>{{ $node->status }}</td>
-                    <td>{{ $node->alerts_suppressed ? 'YES (WAN DOWN)' : 'NO' }}</td>
-                    <td>{{ $node->device_maps_count }}</td>
-                    <td>{{ $node->queued_batches }}</td>
-                    <td>{{ $node->last_acked_seq }}</td>
-                    <td>{{ $node->last_clock_skew_sec }}s</td>
-                </tr>
-            @endforeach
-        </tbody>
-    </table>
+    @if (session('proxy_notice'))
+        <div class="alert alert-success" style="margin-bottom: 14px;">
+            {{ session('proxy_notice') }}
+        </div>
+    @endif
 
-    <h2>Recent Proxy & Replayed Offline Events</h2>
-    <ul>
-        @foreach ($recentEvents as $event)
-            <li>[{{ $event->severity }}] {{ $event->event_type }} — {{ $event->message }}</li>
+    @if (session('provisioned_proxy'))
+        @php
+            $prov = session('provisioned_proxy');
+        @endphp
+        <div class="panel panel-warning" style="margin-bottom: 16px;">
+            <div class="panel-heading">
+                <strong>Setup Proxy — {{ $prov['site_code'] }}</strong>
+                <span class="pull-right text-muted">Shown once — save securely</span>
+            </div>
+            <div class="panel-body">
+                <ul class="nav nav-pills" style="margin-bottom: 10px;">
+                    <li class="active"><a href="#prov-systemd" data-toggle="tab">Linux VM (systemd)</a></li>
+                    <li><a href="#prov-docker" data-toggle="tab">Docker Compose</a></li>
+                </ul>
+                <div class="tab-content">
+                    <div class="tab-pane active" id="prov-systemd">
+<pre style="margin: 0;"># /etc/librenms-proxy/agent.env (chmod 600)
+LIBRENMS_PROXY_CENTRAL_URL={{ $centralUrl }}
+LIBRENMS_PROXY_UUID={{ $prov['proxy_uuid'] }}
+LIBRENMS_PROXY_TOKEN={{ $prov['bearer_token'] }}
+LIBRENMS_PROXY_SIGNING_SECRET={{ $prov['signing_secret'] }}
+LIBRENMS_PROXY_RETENTION_DAYS={{ $prov['retention_days'] }}
+LIBRENMS_PROXY_MAX_DISK_MB={{ $prov['max_disk_mb'] }}
+
+sudo systemctl enable --now librenms-proxy-agent</pre>
+                    </div>
+                    <div class="tab-pane" id="prov-docker">
+<pre style="margin: 0;"># .env for deploy/docker/compose.branch.yaml
+LIBRENMS_PROXY_CENTRAL_URL={{ $centralUrl }}
+LIBRENMS_PROXY_UUID={{ $prov['proxy_uuid'] }}
+LIBRENMS_PROXY_TOKEN={{ $prov['bearer_token'] }}
+LIBRENMS_PROXY_SIGNING_SECRET={{ $prov['signing_secret'] }}
+LIBRENMS_PROXY_RETENTION_DAYS={{ $prov['retention_days'] }}
+LIBRENMS_PROXY_MAX_DISK_MB={{ $prov['max_disk_mb'] }}
+
+docker compose -f deploy/docker/compose.branch.yaml --env-file .env up -d</pre>
+                    </div>
+                </div>
+            </div>
+        </div>
+    @endif
+
+    @if (session('rotated_proxy_token'))
+        @php
+            $rot = session('rotated_proxy_token');
+        @endphp
+        <div class="panel panel-info" style="margin-bottom: 16px;">
+            <div class="panel-heading">
+                <strong>New Key — {{ $rot['site_code'] }}</strong>
+                <span class="pull-right">Previous key valid until {{ $rot['grace_until'] }}</span>
+            </div>
+            <div class="panel-body">
+<pre style="margin: 0;">LIBRENMS_PROXY_UUID={{ $rot['proxy_uuid'] }}
+LIBRENMS_PROXY_TOKEN={{ $rot['bearer_token'] }}</pre>
+            </div>
+        </div>
+    @endif
+
+    {{-- Header & Tabs --}}
+    <div class="panel panel-default" style="margin-bottom: 16px;">
+        <div class="panel-body" style="padding: 12px 16px 0 16px;">
+            <div class="clearfix" style="margin-bottom: 10px;">
+                <h4 class="pull-left" style="margin: 4px 0; font-weight: 600;">Proxies</h4>
+                <div class="pull-right">
+                    <a href="{{ url('addhost') }}" class="btn btn-default btn-sm">+ Add Device</a>
+                    <button type="button" class="btn btn-primary btn-sm" data-toggle="modal" data-target="#modal-add-proxy">+ Add Proxy</button>
+                </div>
+            </div>
+
+            <ul class="nav nav-tabs" style="border-bottom: none;">
+                <li class="{{ $activeTab === 'overview' ? 'active' : '' }}">
+                    <a href="{{ route('librenms-proxy.dashboard', ['tab' => 'overview']) }}">Overview</a>
+                </li>
+                <li class="{{ $activeTab === 'proxies' ? 'active' : '' }}">
+                    <a href="{{ route('librenms-proxy.dashboard', ['tab' => 'proxies']) }}">Proxies ({{ $stats['proxies_total'] }})</a>
+                </li>
+                <li class="{{ $activeTab === 'devices' ? 'active' : '' }}">
+                    <a href="{{ route('librenms-proxy.dashboard', ['tab' => 'devices']) }}">Devices ({{ $stats['devices_total'] }})</a>
+                </li>
+                <li class="{{ $activeTab === 'events' ? 'active' : '' }}">
+                    <a href="{{ route('librenms-proxy.dashboard', ['tab' => 'events']) }}">Events &amp; Sync</a>
+                </li>
+                <li class="{{ $activeTab === 'settings' ? 'active' : '' }}">
+                    <a href="{{ route('librenms-proxy.dashboard', ['tab' => 'settings']) }}">Settings</a>
+                </li>
+            </ul>
+        </div>
+    </div>
+
+    {{-- TAB 1: OVERVIEW --}}
+    @if ($activeTab === 'overview')
+        @foreach ($offlineNodes as $offNode)
+            <div class="alert alert-danger" style="padding: 10px 14px; margin-bottom: 12px;">
+                <span class="label label-danger" style="margin-right: 6px;">WAN Down</span>
+                <strong>{{ $offNode->name }} ({{ $offNode->site_code }})</strong>
+                &mdash;
+                {{ $offNode->offline_since ? 'Offline '.$offNode->offline_since->diffForHumans(null, true) : 'Offline' }}
+                &bull; {{ $offNode->device_maps_count }} device alerts muted
+                <a href="{{ route('librenms-proxy.dashboard', ['tab' => 'events']) }}" class="btn btn-default btn-xs pull-right">View Events</a>
+            </div>
         @endforeach
-    </ul>
-</body>
-</html>
+
+        <div class="row" style="margin-bottom: 14px;">
+            <div class="col-xs-6 col-md-3">
+                <div class="panel panel-default" style="margin-bottom: 10px;">
+                    <div class="panel-body" style="padding: 12px 14px;">
+                        <div class="text-muted" style="font-size: 12px;">Proxies Online</div>
+                        <div style="font-size: 22px; font-weight: 700;">{{ $stats['proxies_online'] }} <small class="text-muted">/ {{ $stats['proxies_total'] }}</small></div>
+                    </div>
+                </div>
+            </div>
+            <div class="col-xs-6 col-md-3">
+                <div class="panel panel-default" style="margin-bottom: 10px;">
+                    <div class="panel-body" style="padding: 12px 14px;">
+                        <div class="text-muted" style="font-size: 12px;">Monitored Devices</div>
+                        <div style="font-size: 22px; font-weight: 700;">{{ $stats['devices_total'] }}</div>
+                    </div>
+                </div>
+            </div>
+            <div class="col-xs-6 col-md-3">
+                <div class="panel panel-default" style="margin-bottom: 10px;">
+                    <div class="panel-body" style="padding: 12px 14px;">
+                        <div class="text-muted" style="font-size: 12px;">Pending Sync</div>
+                        <div style="font-size: 22px; font-weight: 700;">{{ $stats['pending_cycles'] }} <small class="text-muted">cycles</small></div>
+                    </div>
+                </div>
+            </div>
+            <div class="col-xs-6 col-md-3">
+                <div class="panel panel-default" style="margin-bottom: 10px;">
+                    <div class="panel-body" style="padding: 12px 14px;">
+                        <div class="text-muted" style="font-size: 12px;">Time Sync</div>
+                        <div style="font-size: 22px; font-weight: 700;">{{ $stats['time_drift_count'] }} <small class="text-muted">drift</small></div>
+                    </div>
+                </div>
+            </div>
+        </div>
+
+        <div class="panel panel-default">
+            <div class="panel-heading"><strong>Branch Status</strong></div>
+            <div class="table-responsive">
+                <table class="table table-hover table-condensed" style="margin-bottom: 0;">
+                    <thead>
+                        <tr>
+                            <th>Branch</th>
+                            <th>Tier</th>
+                            <th>Status</th>
+                            <th>Devices</th>
+                            <th>Pending Sync</th>
+                            <th>Local Buffer</th>
+                            <th>Time Sync</th>
+                            <th>Last Seen</th>
+                        </tr>
+                    </thead>
+                    <tbody>
+                        @forelse ($nodes as $node)
+                            <tr>
+                                <td><strong>{{ $node->name }}</strong> <span class="text-muted">{{ $node->site_code }}</span></td>
+                                <td><span class="label {{ $node->tier === 'full' ? 'label-info' : 'label-default' }}">{{ ucfirst($node->tier) }}</span></td>
+                                <td>
+                                    @if ($node->status === 'online')
+                                        <span class="label label-success">Online</span>
+                                    @elseif ($node->status === 'offline')
+                                        <span class="label label-danger">WAN Down (Muted)</span>
+                                    @else
+                                        <span class="label label-default">{{ ucfirst($node->status) }}</span>
+                                    @endif
+                                </td>
+                                <td>{{ $node->device_maps_count }}</td>
+                                <td>{{ $node->queued_batches > 0 ? $node->queued_batches.' cycles' : '0' }}</td>
+                                <td>{{ round($node->sqlite_bytes / 1048576, 1) }} MB / {{ $node->max_disk_mb }} MB</td>
+                                <td>
+                                    @if (abs($node->last_clock_skew_sec) > $driftWarnSeconds)
+                                        <span class="label label-warning">+{{ abs($node->last_clock_skew_sec) }}s Drift</span>
+                                    @else
+                                        <span class="label label-success">Synced</span>
+                                    @endif
+                                </td>
+                                <td>{{ $node->last_heartbeat_at ? $node->last_heartbeat_at->diffForHumans() : 'Never' }}</td>
+                            </tr>
+                        @empty
+                            <tr><td colspan="8" class="text-muted text-center">No proxies configured yet.</td></tr>
+                        @endforelse
+                    </tbody>
+                </table>
+            </div>
+        </div>
+    @endif
+
+    {{-- TAB 2: PROXIES --}}
+    @if ($activeTab === 'proxies')
+        <div class="panel panel-default">
+            <div class="panel-heading clearfix">
+                <strong>Proxies</strong>
+                <button type="button" class="btn btn-primary btn-xs pull-right" data-toggle="modal" data-target="#modal-add-proxy">+ Add Proxy</button>
+            </div>
+            <div class="table-responsive">
+                <table class="table table-hover table-condensed" style="margin-bottom: 0;">
+                    <thead>
+                        <tr>
+                            <th>Branch</th>
+                            <th>Poller Group</th>
+                            <th>Tier</th>
+                            <th>Poll / Retention</th>
+                            <th>Status</th>
+                            <th>Last Seen</th>
+                            <th>Actions</th>
+                        </tr>
+                    </thead>
+                    <tbody>
+                        @forelse ($nodes as $node)
+                            <tr>
+                                <td><strong>{{ $node->name }}</strong> <span class="text-muted">{{ $node->site_code }}</span></td>
+                                <td><code>{{ $node->poller_group_id !== null ? 'PG #'.$node->poller_group_id : '-' }}</code></td>
+                                <td><span class="label {{ $node->tier === 'full' ? 'label-info' : 'label-default' }}">{{ ucfirst($node->tier) }}</span></td>
+                                <td>{{ (int) round($node->poll_interval_sec / 60) }}m &bull; {{ $node->retention_days }}d / {{ $node->max_disk_mb }} MB</td>
+                                <td>
+                                    @if ($node->status === 'online')
+                                        <span class="label label-success">Online</span>
+                                    @elseif ($node->status === 'offline')
+                                        <span class="label label-danger">WAN Down (Muted)</span>
+                                    @else
+                                        <span class="label label-default">{{ ucfirst($node->status) }}</span>
+                                    @endif
+                                </td>
+                                <td>{{ $node->last_heartbeat_at ? $node->last_heartbeat_at->diffForHumans() : 'Never' }}</td>
+                                <td>
+                                    <form method="post" action="{{ route('librenms-proxy.nodes.rotate-token', $node) }}" style="display:inline-block;">
+                                        @csrf
+                                        <input type="hidden" name="grace_hours" value="24">
+                                        <button type="submit" class="btn btn-default btn-xs">Rotate Key</button>
+                                    </form>
+                                    <form method="post" action="{{ route('librenms-proxy.nodes.reset-chain', $node) }}" style="display:inline-block;">
+                                        @csrf
+                                        <button type="submit" class="btn btn-default btn-xs">Re-sync</button>
+                                    </form>
+                                    <form method="post" action="{{ route('librenms-proxy.nodes.destroy', $node) }}" style="display:inline-block;" onsubmit="return confirm('Remove proxy {{ $node->site_code }} and return devices to Master?');">
+                                        @csrf
+                                        @method('DELETE')
+                                        <button type="submit" class="btn btn-danger btn-xs">Remove</button>
+                                    </form>
+                                </td>
+                            </tr>
+                        @empty
+                            <tr><td colspan="7" class="text-muted text-center">No proxies configured yet.</td></tr>
+                        @endforelse
+                    </tbody>
+                </table>
+            </div>
+        </div>
+    @endif
+
+    {{-- TAB 3: DEVICES --}}
+    @if ($activeTab === 'devices')
+        <div class="panel panel-default">
+            <div class="panel-heading clearfix">
+                <strong>Monitored Devices</strong>
+                <div class="pull-right">
+                    <button type="button" class="btn btn-default btn-xs" data-toggle="modal" data-target="#modal-shared-ip">+ Shared IP Device</button>
+                    <a href="{{ url('addhost') }}" class="btn btn-primary btn-xs">+ Add Device</a>
+                </div>
+            </div>
+            <div class="table-responsive">
+                <table class="table table-hover table-condensed" style="margin-bottom: 0;">
+                    <thead>
+                        <tr>
+                            <th>Device Name</th>
+                            <th>Branch</th>
+                            <th>Local IP</th>
+                            <th>SNMP / Ping</th>
+                            <th>OS / Model / SN</th>
+                            <th>Status</th>
+                            <th>Action</th>
+                        </tr>
+                    </thead>
+                    <tbody>
+                        @forelse ($deviceMaps as $map)
+                            <tr>
+                                <td>
+                                    @if ($map->device_id)
+                                        <a href="{{ url('device/device='.$map->device_id) }}"><strong>{{ $map->logical_hostname }}</strong></a>
+                                    @else
+                                        <strong>{{ $map->logical_hostname }}</strong>
+                                    @endif
+                                </td>
+                                <td><code>{{ $map->proxyNode?->site_code ?? '-' }}</code></td>
+                                <td>
+                                    <code>{{ $map->target_ip }}</code>
+                                    @if (($ipCounts[$map->target_ip] ?? 0) > 1)
+                                        <span class="label label-warning">Shared IP</span>
+                                    @endif
+                                </td>
+                                <td>{{ strtoupper($map->snmp_version) }}{{ $map->icmp_enabled ? ' • Ping' : '' }}</td>
+                                <td>{{ $map->detected_os ?? '-' }} &bull; {{ $map->detected_hardware ?? '-' }} &bull; <code>{{ $map->detected_serial ?? '-' }}</code></td>
+                                <td>
+                                    @if ($map->proxyNode?->alerts_suppressed)
+                                        <span class="label label-warning">WAN Muted</span>
+                                    @elseif ($map->enabled)
+                                        <span class="label label-success">Active</span>
+                                    @else
+                                        <span class="label label-default">Disabled</span>
+                                    @endif
+                                </td>
+                                <td>
+                                    <form method="post" action="{{ route('librenms-proxy.devices.destroy', $map) }}" style="display:inline-block;">
+                                        @csrf
+                                        @method('DELETE')
+                                        <button type="submit" class="btn btn-default btn-xs">Detach</button>
+                                    </form>
+                                </td>
+                            </tr>
+                        @empty
+                            <tr><td colspan="7" class="text-muted text-center">No devices assigned to a proxy yet.</td></tr>
+                        @endforelse
+                    </tbody>
+                </table>
+            </div>
+        </div>
+    @endif
+
+    {{-- TAB 4: EVENTS & SYNC --}}
+    @if ($activeTab === 'events')
+        <div class="row">
+            <div class="col-md-7">
+                <div class="panel panel-default">
+                    <div class="panel-heading"><strong>Recent Events</strong></div>
+                    <div class="table-responsive">
+                        <table class="table table-hover table-condensed" style="margin-bottom: 0;">
+                            <thead>
+                                <tr>
+                                    <th>Time</th>
+                                    <th>Branch</th>
+                                    <th>Event</th>
+                                    <th>Detail</th>
+                                </tr>
+                            </thead>
+                            <tbody>
+                                @forelse ($recentEvents as $event)
+                                    @php
+                                        $eventLabel = match ($event->event_type) {
+                                            'proxy_unreachable' => 'WAN Down',
+                                            'proxy_recovered' => 'WAN Restored',
+                                            'clock_skew_warning' => 'Time Drift',
+                                            'device_down_offline' => 'Device Down',
+                                            'device_up_offline' => 'Device Up',
+                                            'buffer_retention_pruned' => 'Buffer Pruned',
+                                            'chain_reset' => 'Re-sync',
+                                            default => $event->event_type,
+                                        };
+                                        $badgeClass = match ($event->severity) {
+                                            'critical' => 'label-danger',
+                                            'warning' => 'label-warning',
+                                            default => 'label-success',
+                                        };
+                                    @endphp
+                                    <tr>
+                                        <td style="white-space:nowrap;">{{ \Illuminate\Support\Carbon::createFromTimestamp($event->occurred_at)->format('Y-m-d H:i') }}</td>
+                                        <td><code>{{ $event->proxyNode?->site_code ?? '-' }}</code></td>
+                                        <td><span class="label {{ $badgeClass }}">{{ $eventLabel }}</span></td>
+                                        <td>{{ $event->message }}</td>
+                                    </tr>
+                                @empty
+                                    <tr><td colspan="4" class="text-muted text-center">No events recorded.</td></tr>
+                                @endforelse
+                            </tbody>
+                        </table>
+                    </div>
+                </div>
+            </div>
+
+            <div class="col-md-5">
+                <div class="panel panel-default">
+                    <div class="panel-heading"><strong>Recent Sync Logs</strong></div>
+                    <div class="table-responsive">
+                        <table class="table table-hover table-condensed" style="margin-bottom: 0;">
+                            <thead>
+                                <tr>
+                                    <th>Branch</th>
+                                    <th>Data Time</th>
+                                    <th>Devices</th>
+                                    <th>Status</th>
+                                </tr>
+                            </thead>
+                            <tbody>
+                                @forelse ($recentBatches as $batch)
+                                    <tr>
+                                        <td><code>{{ $batch->proxyNode?->site_code ?? '-' }}</code></td>
+                                        <td>{{ \Illuminate\Support\Carbon::createFromTimestamp($batch->collected_at)->format('Y-m-d H:i') }}</td>
+                                        <td>{{ $batch->sample_count }}</td>
+                                        <td><span class="label label-success">{{ $batch->status === 'applied' ? 'Synced' : ucfirst($batch->status) }}</span></td>
+                                    </tr>
+                                @empty
+                                    <tr><td colspan="4" class="text-muted text-center">No sync logs yet.</td></tr>
+                                @endforelse
+                            </tbody>
+                        </table>
+                    </div>
+                </div>
+            </div>
+        </div>
+    @endif
+
+    {{-- TAB 5: SETTINGS --}}
+    @if ($activeTab === 'settings')
+        <div class="row">
+            <div class="col-md-6">
+                <div class="panel panel-default">
+                    <div class="panel-heading"><strong>Monitoring &amp; Alerts</strong></div>
+                    <div class="panel-body">
+                        <table class="table table-condensed" style="margin-bottom: 0;">
+                            <tr><td class="text-muted">Offline Timeout</td><td><code>{{ $offlineTimeoutSeconds }}s</code></td></tr>
+                            <tr><td class="text-muted">Time Drift Warn / Block</td><td><code>{{ $driftWarnSeconds }}s / {{ $driftRejectSeconds }}s</code></td></tr>
+                            <tr><td class="text-muted">Default Retention</td><td><code>{{ $defaultRetentionDays }} days</code></td></tr>
+                            <tr><td class="text-muted">Max Local Buffer</td><td><code>{{ $defaultMaxDiskMb }} MB</code></td></tr>
+                            <tr><td class="text-muted">Auto Poller Group per Proxy</td><td><span class="label {{ $autoPollerGroup ? 'label-success' : 'label-default' }}">{{ $autoPollerGroup ? 'Enabled' : 'Disabled' }}</span></td></tr>
+                            <tr><td class="text-muted">Auto-mute Child Alerts on WAN Down</td><td><span class="label {{ $autoAlertSchedule ? 'label-success' : 'label-default' }}">{{ $autoAlertSchedule ? 'Enabled' : 'Disabled' }}</span></td></tr>
+                        </table>
+                    </div>
+                </div>
+            </div>
+            <div class="col-md-6">
+                <div class="panel panel-default">
+                    <div class="panel-heading"><strong>System</strong></div>
+                    <div class="panel-body">
+                        <table class="table table-condensed" style="margin-bottom: 0;">
+                            <tr><td class="text-muted">Master Poller Group</td><td><code>0 (Default)</code></td></tr>
+                            <tr><td class="text-muted">RRD Directory</td><td><code>{{ $rrdDir }}</code></td></tr>
+                            <tr><td class="text-muted">RRDCached</td><td><code>{{ $rrdcachedAddress }}</code></td></tr>
+                            <tr><td class="text-muted">API Rate Limit</td><td><code>{{ $apiRateLimit }} req/min</code></td></tr>
+                        </table>
+                    </div>
+                </div>
+            </div>
+        </div>
+    @endif
+
+    {{-- MODAL: ADD PROXY --}}
+    <div class="modal fade" id="modal-add-proxy" tabindex="-1" role="dialog">
+        <div class="modal-dialog" role="document">
+            <form method="post" action="{{ route('librenms-proxy.nodes.store') }}" class="modal-content">
+                @csrf
+                <div class="modal-header">
+                    <button type="button" class="close" data-dismiss="modal">&times;</button>
+                    <h4 class="modal-title">Add Proxy</h4>
+                </div>
+                <div class="modal-body">
+                    <div class="row">
+                        <div class="col-sm-6 form-group">
+                            <label>Branch Name</label>
+                            <input type="text" name="name" class="form-control" required placeholder="Jakarta Core">
+                        </div>
+                        <div class="col-sm-6 form-group">
+                            <label>Site Code</label>
+                            <input type="text" name="site_code" class="form-control" required placeholder="br-jkt">
+                        </div>
+                        <div class="col-sm-6 form-group">
+                            <label>Tier</label>
+                            <select name="tier" class="form-control">
+                                <option value="micro">Micro (&lt; 2 GB RAM)</option>
+                                <option value="full">Full (VM / Server)</option>
+                            </select>
+                        </div>
+                        <div class="col-sm-6 form-group">
+                            <label>Poll Interval (sec)</label>
+                            <input type="number" name="poll_interval_sec" class="form-control" value="300" min="60" max="3600">
+                        </div>
+                        <div class="col-sm-6 form-group">
+                            <label>Retention (days)</label>
+                            <input type="number" name="retention_days" class="form-control" value="{{ $defaultRetentionDays }}" min="1" max="90">
+                        </div>
+                        <div class="col-sm-6 form-group">
+                            <label>Max Buffer (MB)</label>
+                            <input type="number" name="max_disk_mb" class="form-control" value="{{ $defaultMaxDiskMb }}" min="128" max="65536">
+                        </div>
+                    </div>
+                </div>
+                <div class="modal-footer">
+                    <button type="button" class="btn btn-default" data-dismiss="modal">Cancel</button>
+                    <button type="submit" class="btn btn-primary">Create</button>
+                </div>
+            </form>
+        </div>
+    </div>
+
+    {{-- MODAL: ADD SHARED-IP DEVICE --}}
+    <div class="modal fade" id="modal-shared-ip" tabindex="-1" role="dialog">
+        <div class="modal-dialog" role="document">
+            <form method="post" action="{{ route('librenms-proxy.devices.store') }}" class="modal-content">
+                @csrf
+                <div class="modal-header">
+                    <button type="button" class="close" data-dismiss="modal">&times;</button>
+                    <h4 class="modal-title">Add Shared-IP Device</h4>
+                </div>
+                <div class="modal-body">
+                    <div class="row">
+                        <div class="col-sm-6 form-group">
+                            <label>Device Name (Unique)</label>
+                            <input type="text" name="logical_hostname" class="form-control" required placeholder="br-bdg-rtr01">
+                        </div>
+                        <div class="col-sm-6 form-group">
+                            <label>Local IP</label>
+                            <input type="text" name="target_ip" class="form-control" required placeholder="192.168.1.1">
+                        </div>
+                        <div class="col-sm-6 form-group">
+                            <label>Proxy</label>
+                            <select name="proxy_node_id" class="form-control" required>
+                                @foreach ($nodes as $node)
+                                    <option value="{{ $node->id }}">{{ $node->name }} ({{ $node->site_code }})</option>
+                                @endforeach
+                            </select>
+                        </div>
+                        <div class="col-sm-6 form-group">
+                            <label>SNMP Version</label>
+                            <select name="snmp_version" class="form-control">
+                                <option value="v2c">SNMPv2c</option>
+                                <option value="v3">SNMPv3</option>
+                            </select>
+                        </div>
+                        <div class="col-sm-6 form-group">
+                            <label>SNMP Community (v2c)</label>
+                            <input type="text" name="community" class="form-control" placeholder="public">
+                        </div>
+                        <div class="col-sm-6 form-group">
+                            <label>SNMP Port</label>
+                            <input type="number" name="snmp_port" class="form-control" value="161" min="1" max="65535">
+                        </div>
+                    </div>
+                </div>
+                <div class="modal-footer">
+                    <button type="button" class="btn btn-default" data-dismiss="modal">Cancel</button>
+                    <button type="submit" class="btn btn-primary">Save</button>
+                </div>
+            </form>
+        </div>
+    </div>
+
+</div>
+@endsection

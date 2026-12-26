@@ -60,5 +60,38 @@ final class RrdZeroGapReplayTest extends TestCase
         $dupRes = $rrd->replaySamples($icmpRrd, $bufferedIcmp, RrdReplayService::ICMP_PERF_DS);
         self::assertSame(0, $dupRes['applied']);
         self::assertSame(24, $dupRes['skipped']);
+
+        // 6. Verify uptime, processor, mempool, and sensor native LibreNMS 26.x RRDs also achieve 0 NaN gaps
+        $uptimeRrd = $rrd->resolveRrdPath('br-sby-rtr01', 'uptime.rrd');
+        $cpuRrd = $rrd->resolveRrdPath('br-sby-rtr01', 'processor-hr-1.rrd');
+        $memRrd = $rrd->resolveRrdPath('br-sby-rtr01', 'mempool-hr-system-0.rrd');
+        $sensorRrd = $rrd->resolveRrdPath('br-sby-rtr01', 'sensor-temperature-mikrotik-1.rrd');
+
+        $rrd->ensureUptimeRrd($uptimeRrd, $t0, $step, $step * 2);
+        $rrd->ensureProcessorRrd($cpuRrd, $t0, $step, $step * 2);
+        $rrd->ensureMempoolRrd($memRrd, $t0, $step, $step * 2);
+        $rrd->ensureSensorRrd($sensorRrd, $t0, $step, $step * 2);
+
+        $uptimeSamples = [];
+        $cpuSamples = [];
+        $memSamples = [];
+        $sensorSamples = [];
+        for ($i = 0; $i <= 6; $i++) {
+            $ts = $t0 + ($i * $step);
+            $uptimeSamples[] = ['ts' => $ts, 'values' => [86400 + ($i * $step)]];
+            $cpuSamples[] = ['ts' => $ts, 'values' => [20.5 + $i]];
+            $memSamples[] = ['ts' => $ts, 'values' => [512_000_000, 1_536_000_000]];
+            $sensorSamples[] = ['ts' => $ts, 'values' => [42.0 + ($i * 0.5)]];
+        }
+
+        $rrd->replaySamples($uptimeRrd, $uptimeSamples, ['uptime']);
+        $rrd->replaySamples($cpuRrd, $cpuSamples, ['usage']);
+        $rrd->replaySamples($memRrd, $memSamples, ['used', 'free']);
+        $rrd->replaySamples($sensorRrd, $sensorSamples, ['sensor']);
+
+        self::assertSame(0, $rrd->fetchRange($uptimeRrd, $t0 + $step, $t0 + (6 * $step), 'AVERAGE', ['uptime'])['nan']);
+        self::assertSame(0, $rrd->fetchRange($cpuRrd, $t0 + $step, $t0 + (6 * $step), 'AVERAGE', ['usage'])['nan']);
+        self::assertSame(0, $rrd->fetchRange($memRrd, $t0 + $step, $t0 + (6 * $step), 'AVERAGE', ['used', 'free'])['nan']);
+        self::assertSame(0, $rrd->fetchRange($sensorRrd, $t0 + $step, $t0 + (6 * $step), 'AVERAGE', ['sensor'])['nan']);
     }
 }

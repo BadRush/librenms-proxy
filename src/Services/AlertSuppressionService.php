@@ -6,21 +6,23 @@ namespace BadRush\Proxy\Services;
 
 use BadRush\Proxy\Models\ProxyNode;
 use BadRush\Proxy\Models\ProxyOfflineEvent;
+use Carbon\CarbonInterface;
 use Illuminate\Database\Eloquent\Collection;
 use Illuminate\Support\Carbon;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Schema;
 
 /**
  * Proxy-Aware Alert Suppression & Audit Replay Service.
  *
- * When a branch WAN link drops, Central fires a SINGLE `proxy_unreachable` event
- * and sets `alerts_suppressed = true` on the ProxyNode, suppressing alert storms
- * for all devices behind that proxy. Once WAN recovers, suppression is lifted and
- * authentic local device outage events captured by the edge proxy are replayed.
+ * When a branch WAN link drops, Central fires a SINGLE `proxy_unreachable` event,
+ * creates a native LibreNMS `alert_schedule` maintenance window covering all child
+ * devices (zero changes needed to existing NOC alert rules), and lifts it upon recovery.
  */
 final class AlertSuppressionService
 {
     /**
-     * Evaluate all online proxies and mark stale nodes offline with alert suppression.
+     * Evaluate all online proxies and mark stale nodes offline with native alert suppression.
      *
      * @return list<ProxyNode> Newly marked offline proxies
      */
@@ -39,28 +41,36 @@ final class AlertSuppressionService
 
         $marked = [];
         foreach ($staleNodes as $node) {
+            $scheduleId = $this->openNativeMaintenanceWindow($node, $reference);
+
             $node->forceFill([
                 'status' => 'offline',
                 'alerts_suppressed' => true,
+                'active_alert_schedule_id' => $scheduleId,
                 'offline_since' => $reference,
             ])->save();
+
+            $message = sprintf(
+                'Proxy %s (%s) unreachable for > %ds; child device alerts muted.',
+                $node->name,
+                $node->site_code,
+                $timeout,
+            );
 
             ProxyOfflineEvent::query()->create([
                 'proxy_node_id' => $node->id,
                 'event_type' => 'proxy_unreachable',
                 'severity' => 'critical',
                 'occurred_at' => $reference->getTimestamp(),
-                'message' => sprintf(
-                    'Branch Proxy %s (%s) unreachable for > %ds; child device alerts suppressed.',
-                    $node->name,
-                    $node->site_code,
-                    $timeout,
-                ),
+                'message' => $message,
                 'context' => [
                     'last_heartbeat_at' => $node->last_heartbeat_at?->toIso8601String(),
                     'timeout_seconds' => $timeout,
+                    'alert_schedule_id' => $scheduleId,
                 ],
             ]);
+
+            $this->writeNativeEventlog(null, $message, 'proxy', 5, $reference);
 
             $marked[] = $node;
         }
@@ -69,7 +79,7 @@ final class AlertSuppressionService
     }
 
     /**
-     * Lift suppression when an offline proxy resumes heartbeats.
+     * Lift suppression and close any active native `alert_schedule` when a proxy recovers.
      */
     public function markRecoveredIfOffline(ProxyNode $node, ?Carbon $now = null): bool
     {
@@ -80,48 +90,58 @@ final class AlertSuppressionService
             ? max(0, $reference->getTimestamp() - $node->offline_since->getTimestamp())
             : 0;
 
+        if ($node->active_alert_schedule_id !== null) {
+            $this->closeNativeMaintenanceWindow($node->active_alert_schedule_id, $reference);
+        }
+
         $node->forceFill([
             'status' => 'online',
             'alerts_suppressed' => false,
+            'active_alert_schedule_id' => null,
             'offline_since' => null,
             'last_heartbeat_at' => $reference,
         ])->save();
 
         if ($wasOffline) {
+            $message = sprintf(
+                'Proxy %s (%s) restored after %ds; syncing buffered data.',
+                $node->name,
+                $node->site_code,
+                $downtimeSec,
+            );
+
             ProxyOfflineEvent::query()->create([
                 'proxy_node_id' => $node->id,
                 'event_type' => 'proxy_recovered',
                 'severity' => 'info',
                 'occurred_at' => $reference->getTimestamp(),
-                'message' => sprintf(
-                    'Branch Proxy %s (%s) recovered after %ds; chronological replay active.',
-                    $node->name,
-                    $node->site_code,
-                    $downtimeSec,
-                ),
+                'message' => $message,
                 'context' => [
                     'downtime_seconds' => $downtimeSec,
                     'queued_batches' => $node->queued_batches,
                 ],
             ]);
+
+            $this->writeNativeEventlog(null, $message, 'proxy', 1, $reference);
         }
 
         return $wasOffline;
     }
 
     /**
-     * Persist authentic local device outage events replayed from an edge proxy batch.
-     * Enforces branch tenant isolation on `device_map_id` and whitelists severity.
+     * Persist authentic local device outage events replayed from a proxy batch.
+     * Enforces branch tenant isolation on `device_map_id`, whitelists severity,
+     * and mirrors authentic device outages into native LibreNMS `eventlog`.
      *
      * @param  list<array<string, mixed>>  $events
      */
     public function recordReplayedEvents(ProxyNode $node, array $events): int
     {
-        /** @var array<int, bool> $allowedDeviceMapIds */
-        $allowedDeviceMapIds = array_fill_keys(
-            array_map('intval', $node->deviceMaps()->pluck('id')->all()),
-            true,
-        );
+        /** @var array<int, int|null> $allowedDeviceMapToNativeId */
+        $allowedDeviceMapToNativeId = [];
+        foreach ($node->deviceMaps()->get(['id', 'device_id']) as $map) {
+            $allowedDeviceMapToNativeId[(int) $map->id] = $map->device_id !== null ? (int) $map->device_id : null;
+        }
 
         $inserted = 0;
 
@@ -139,7 +159,7 @@ final class AlertSuppressionService
             }
 
             $rawDeviceMapId = $event['device_map_id'] ?? null;
-            $deviceMapId = is_numeric($rawDeviceMapId) && isset($allowedDeviceMapIds[(int) $rawDeviceMapId])
+            $deviceMapId = is_numeric($rawDeviceMapId) && array_key_exists((int) $rawDeviceMapId, $allowedDeviceMapToNativeId)
                 ? (int) $rawDeviceMapId
                 : null;
 
@@ -159,9 +179,97 @@ final class AlertSuppressionService
                 'message' => $message,
                 'context' => $context,
             ]);
+
+            $nativeDeviceId = $deviceMapId !== null ? $allowedDeviceMapToNativeId[$deviceMapId] : null;
+            $nativeSev = match ($severity) {
+                'critical' => 5,
+                'warning' => 4,
+                default => 1,
+            };
+            $this->writeNativeEventlog(
+                $nativeDeviceId,
+                $message,
+                'proxy',
+                $nativeSev,
+                Carbon::createFromTimestamp($occurredAt),
+            );
+
             $inserted++;
         }
 
         return $inserted;
+    }
+
+    private function openNativeMaintenanceWindow(ProxyNode $node, CarbonInterface $reference): ?int
+    {
+        if (
+            ! config('librenms-proxy.auto_alert_schedule', true)
+            || ! Schema::hasTable('alert_schedule')
+            || ! Schema::hasTable('alert_schedulables')
+        ) {
+            return null;
+        }
+
+        /** @var list<int> $nativeDeviceIds */
+        $nativeDeviceIds = array_values(array_filter(
+            array_map(
+                static fn (mixed $id): int => is_numeric($id) ? (int) $id : 0,
+                $node->deviceMaps()->whereNotNull('device_id')->pluck('device_id')->all(),
+            ),
+            static fn (int $id): bool => $id > 0,
+        ));
+
+        if ($nativeDeviceIds === []) {
+            return null;
+        }
+
+        $scheduleId = (int) DB::table('alert_schedule')->insertGetId([
+            'recurring' => 0,
+            'start' => $reference->toDateTimeString(),
+            'end' => $reference->copy()->addDays(max(1, $node->retention_days))->toDateTimeString(),
+            'title' => sprintf('Proxy WAN Down: %s (%s)', $node->name, $node->site_code),
+            'notes' => 'Auto-managed by librenms-proxy while branch WAN link is unreachable.',
+            'behavior' => 1, // Skip alerts (LibreNMS MaintenanceBehavior::SKIP_ALERTS)
+        ]);
+
+        $rows = [];
+        foreach ($nativeDeviceIds as $deviceId) {
+            $rows[] = [
+                'schedule_id' => $scheduleId,
+                'alert_schedulable_id' => $deviceId,
+                'alert_schedulable_type' => 'device',
+            ];
+        }
+        DB::table('alert_schedulables')->insert($rows);
+
+        return $scheduleId;
+    }
+
+    private function closeNativeMaintenanceWindow(int $scheduleId, CarbonInterface $reference): void
+    {
+        if (! Schema::hasTable('alert_schedule')) {
+            return;
+        }
+
+        DB::table('alert_schedule')
+            ->where('schedule_id', $scheduleId)
+            ->update(['end' => $reference->toDateTimeString()]);
+    }
+
+    private function writeNativeEventlog(?int $deviceId, string $message, string $type, int $severity, CarbonInterface $timestamp): void
+    {
+        if (! Schema::hasTable('eventlog')) {
+            return;
+        }
+
+        DB::table('eventlog')->insert([
+            'datetime' => $timestamp->toDateTimeString(),
+            'device_id' => $deviceId ?? 0,
+            'message' => $message,
+            'type' => $type,
+            'reference' => null,
+            'username' => 'librenms-proxy',
+            'severity' => $severity,
+        ]);
     }
 }

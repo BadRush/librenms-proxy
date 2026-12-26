@@ -7,6 +7,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/gosnmp/gosnmp"
@@ -18,6 +19,7 @@ type Manifest struct {
 	ProxyUUID       string         `json:"proxy_uuid"`
 	SiteCode        string         `json:"site_code"`
 	Tier            string         `json:"tier"`
+	ChainGeneration uint64         `json:"chain_generation,omitempty"`
 	ManifestVersion int            `json:"manifest_version"`
 	PollIntervalSec int            `json:"poll_interval_sec"`
 	Devices         []DeviceTarget `json:"devices"`
@@ -25,23 +27,26 @@ type Manifest struct {
 
 // DeviceTarget describes a single branch-local device (supports overlapping private IPs).
 type DeviceTarget struct {
-	DeviceMapID      int64         `json:"device_map_id"`
-	DeviceID         *int64        `json:"device_id,omitempty"`
-	LogicalHostname  string        `json:"logical_hostname"`
-	TargetIP         string        `json:"target_ip"`
-	SNMPPort         uint16        `json:"snmp_port"`
-	SNMPVersion      string        `json:"snmp_version"`
-	ICMPEnabled      bool          `json:"icmp_enabled"`
-	OSSNProbeEnabled bool          `json:"os_sn_probe_enabled"`
-	Credentials      SNMPCreds     `json:"credentials"`
-	Ports            []PortTarget  `json:"ports"`
-	Sensors          []SensorTarget `json:"sensors"`
+	DeviceMapID      int64             `json:"device_map_id"`
+	DeviceID         *int64            `json:"device_id,omitempty"`
+	LogicalHostname  string            `json:"logical_hostname"`
+	TargetIP         string            `json:"target_ip"`
+	SNMPPort         uint16            `json:"snmp_port"`
+	SNMPVersion      string            `json:"snmp_version"`
+	ICMPEnabled      bool              `json:"icmp_enabled"`
+	OSSNProbeEnabled bool              `json:"os_sn_probe_enabled"`
+	Credentials      SNMPCreds         `json:"credentials"`
+	Ports            []PortTarget      `json:"ports"`
+	Processors       []ProcessorTarget `json:"processors,omitempty"`
+	Mempools         []MempoolTarget   `json:"mempools,omitempty"`
+	Sensors          []SensorTarget    `json:"sensors,omitempty"`
 }
 
 // SNMPCreds holds v2c or v3 parameters delivered over TLS 1.3.
 type SNMPCreds struct {
 	Community string `json:"community,omitempty"`
 	Username  string `json:"username,omitempty"`
+	AuthLevel string `json:"auth_level,omitempty"`
 	AuthProto string `json:"auth_proto,omitempty"`
 	AuthPass  string `json:"auth_pass,omitempty"`
 	PrivProto string `json:"priv_proto,omitempty"`
@@ -53,9 +58,29 @@ type PortTarget struct {
 	IfIndex int   `json:"if_index"`
 }
 
+type ProcessorTarget struct {
+	ProcessorID int64  `json:"processor_id"`
+	Type        string `json:"type"`
+	Index       string `json:"index"`
+	OID         string `json:"oid"`
+	Precision   int    `json:"precision"`
+}
+
+type MempoolTarget struct {
+	MempoolID int64  `json:"mempool_id"`
+	Type      string `json:"type"`
+	Class     string `json:"class"`
+	Index     string `json:"index"`
+	UsedOID   string `json:"used_oid,omitempty"`
+	FreeOID   string `json:"free_oid,omitempty"`
+	Precision int    `json:"precision"`
+}
+
 type SensorTarget struct {
 	SensorID   int64   `json:"sensor_id"`
 	Class      string  `json:"class"`
+	Type       string  `json:"type,omitempty"`
+	Index      string  `json:"index,omitempty"`
 	OID        string  `json:"oid"`
 	Divisor    float64 `json:"divisor"`
 	Multiplier float64 `json:"multiplier"`
@@ -68,13 +93,15 @@ type BatchPayload struct {
 }
 
 type DeviceSample struct {
-	LogicalHostname string          `json:"logical_hostname"`
-	Timestamp       int64           `json:"ts"`
-	ICMP            *ICMPSample     `json:"icmp,omitempty"`
-	System          *SystemSample   `json:"system,omitempty"`
-	Inventory       *InventoryInfo  `json:"inventory,omitempty"`
-	Ports           []PortSample    `json:"ports,omitempty"`
-	Sensors         []SensorSample  `json:"sensors,omitempty"`
+	LogicalHostname string            `json:"logical_hostname"`
+	Timestamp       int64             `json:"ts"`
+	ICMP            *ICMPSample       `json:"icmp,omitempty"`
+	System          *SystemSample     `json:"system,omitempty"`
+	Inventory       *InventoryInfo    `json:"inventory,omitempty"`
+	Ports           []PortSample      `json:"ports,omitempty"`
+	Processors      []ProcessorSample `json:"processors,omitempty"`
+	Mempools        []MempoolSample   `json:"mempools,omitempty"`
+	Sensors         []SensorSample    `json:"sensors,omitempty"`
 }
 
 type ICMPSample struct {
@@ -100,16 +127,38 @@ type InventoryInfo struct {
 }
 
 type PortSample struct {
-	PortID     int64  `json:"port_id"`
-	IfIndex    int    `json:"if_index"`
-	InOctets   uint64 `json:"in_octets"`
-	OutOctets  uint64 `json:"out_octets"`
-	OperStatus int    `json:"oper_status,omitempty"`
+	PortID      int64  `json:"port_id"`
+	IfIndex     int    `json:"if_index"`
+	InOctets    uint64 `json:"in_octets"`
+	OutOctets   uint64 `json:"out_octets"`
+	InUcastPkts uint64 `json:"in_ucast_pkts,omitempty"`
+	OutUcastPkt uint64 `json:"out_ucast_pkts,omitempty"`
+	InErrors    uint64 `json:"in_errors,omitempty"`
+	OutErrors   uint64 `json:"out_errors,omitempty"`
+	OperStatus  int    `json:"oper_status,omitempty"`
+}
+
+type ProcessorSample struct {
+	ProcessorID int64   `json:"processor_id"`
+	Type        string  `json:"type"`
+	Index       string  `json:"index"`
+	Usage       float64 `json:"usage"`
+}
+
+type MempoolSample struct {
+	MempoolID int64  `json:"mempool_id"`
+	Type      string `json:"type"`
+	Class     string `json:"class"`
+	Index     string `json:"index"`
+	Used      uint64 `json:"used"`
+	Free      uint64 `json:"free"`
 }
 
 type SensorSample struct {
 	SensorID int64   `json:"sensor_id"`
 	Class    string  `json:"class"`
+	Type     string  `json:"type,omitempty"`
+	Index    string  `json:"index,omitempty"`
 	Value    float64 `json:"value"`
 }
 
@@ -126,51 +175,165 @@ type Collector interface {
 	PollAll(ctx context.Context, manifest Manifest, now int64) (BatchPayload, error)
 }
 
-// EdgeCollector performs local ICMP and SNMP polling on branch devices.
+// EdgeCollector performs concurrent local ICMP and SNMPv2c/v3 polling on branch devices.
 type EdgeCollector struct {
 	Timeout time.Duration
+	Workers int
+
+	mu            sync.Mutex
+	lastReachable map[string]bool
+	probeDeviceFn func(ctx context.Context, dev DeviceTarget, now int64) (DeviceSample, bool)
 }
 
 func NewEdgeCollector(timeout time.Duration) *EdgeCollector {
+	return NewEdgeCollectorWithWorkers(timeout, 0)
+}
+
+func NewEdgeCollectorWithWorkers(timeout time.Duration, workers int) *EdgeCollector {
 	if timeout <= 0 {
 		timeout = 3 * time.Second
 	}
-	return &EdgeCollector{Timeout: timeout}
+	c := &EdgeCollector{
+		Timeout:       timeout,
+		Workers:       workers,
+		lastReachable: make(map[string]bool),
+	}
+	c.probeDeviceFn = c.pollSingleDevice
+	return c
 }
 
+func (c *EdgeCollector) effectiveWorkers(manifest Manifest) int {
+	if c.Workers > 0 {
+		return c.Workers
+	}
+	if strings.EqualFold(manifest.Tier, "full") {
+		return 32
+	}
+	return 8
+}
+
+// PollAll polls all devices in the manifest using a bounded worker pool while preserving
+// deterministic sample ordering and stateful up/down transition event deduplication.
 func (c *EdgeCollector) PollAll(ctx context.Context, manifest Manifest, now int64) (BatchPayload, error) {
-	payload := BatchPayload{
-		Samples: make([]DeviceSample, 0, len(manifest.Devices)),
+	n := len(manifest.Devices)
+	if n == 0 {
+		return BatchPayload{Samples: []DeviceSample{}}, nil
 	}
 
-	for _, dev := range manifest.Devices {
-		sample := DeviceSample{
-			LogicalHostname: dev.LogicalHostname,
-			Timestamp:       now,
-		}
+	workers := c.effectiveWorkers(manifest)
+	if workers > n {
+		workers = n
+	}
 
-		if dev.ICMPEnabled {
-			icmp := c.probeICMP(ctx, dev.TargetIP)
-			sample.ICMP = &icmp
-			if icmp.Status == 0 {
-				idCopy := dev.DeviceMapID
-				payload.Events = append(payload.Events, OfflineEvent{
-					DeviceMapID: &idCopy,
-					EventType:   "device_down_offline",
-					Severity:    "critical",
-					OccurredAt:  now,
-					Message:     fmt.Sprintf("%s (%s) unreachable via ICMP from local branch proxy", dev.LogicalHostname, dev.TargetIP),
-				})
-				payload.Samples = append(payload.Samples, sample)
-				continue
+	type job struct {
+		idx int
+		dev DeviceTarget
+	}
+	type result struct {
+		idx       int
+		dev       DeviceTarget
+		sample    DeviceSample
+		reachable bool
+	}
+
+	jobs := make(chan job, n)
+	results := make(chan result, n)
+
+	var wg sync.WaitGroup
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for j := range jobs {
+				sample, reachable := c.probeDeviceFn(ctx, j.dev, now)
+				results <- result{
+					idx:       j.idx,
+					dev:       j.dev,
+					sample:    sample,
+					reachable: reachable,
+				}
 			}
-		}
+		}()
+	}
 
-		c.pollSNMP(dev, &sample)
-		payload.Samples = append(payload.Samples, sample)
+	for idx, dev := range manifest.Devices {
+		jobs <- job{idx: idx, dev: dev}
+	}
+	close(jobs)
+
+	go func() {
+		wg.Wait()
+		close(results)
+	}()
+
+	ordered := make([]result, n)
+	for res := range results {
+		ordered[res.idx] = res
+	}
+
+	payload := BatchPayload{
+		Samples: make([]DeviceSample, 0, n),
+	}
+
+	for _, res := range ordered {
+		payload.Samples = append(payload.Samples, res.sample)
+		if evt := c.evaluateStateTransition(res.dev, res.reachable, now); evt != nil {
+			payload.Events = append(payload.Events, *evt)
+		}
 	}
 
 	return payload, nil
+}
+
+// evaluateStateTransition emits device_down_offline on up->down (or first-seen down)
+// and device_up_offline on down->up so repeated offline polls do not spam duplicate events.
+func (c *EdgeCollector) evaluateStateTransition(dev DeviceTarget, reachable bool, now int64) *OfflineEvent {
+	c.mu.Lock()
+	prev, seen := c.lastReachable[dev.LogicalHostname]
+	c.lastReachable[dev.LogicalHostname] = reachable
+	c.mu.Unlock()
+
+	if !reachable && (!seen || prev) {
+		idCopy := dev.DeviceMapID
+		return &OfflineEvent{
+			DeviceMapID: &idCopy,
+			EventType:   "device_down_offline",
+			Severity:    "critical",
+			OccurredAt:  now,
+			Message:     fmt.Sprintf("%s (%s) unreachable locally from proxy", dev.LogicalHostname, dev.TargetIP),
+		}
+	}
+
+	if reachable && seen && !prev {
+		idCopy := dev.DeviceMapID
+		return &OfflineEvent{
+			DeviceMapID: &idCopy,
+			EventType:   "device_up_offline",
+			Severity:    "info",
+			OccurredAt:  now,
+			Message:     fmt.Sprintf("%s (%s) reachable again locally from proxy", dev.LogicalHostname, dev.TargetIP),
+		}
+	}
+
+	return nil
+}
+
+func (c *EdgeCollector) pollSingleDevice(ctx context.Context, dev DeviceTarget, now int64) (DeviceSample, bool) {
+	sample := DeviceSample{
+		LogicalHostname: dev.LogicalHostname,
+		Timestamp:       now,
+	}
+
+	if dev.ICMPEnabled {
+		icmp := c.probeICMP(ctx, dev.TargetIP)
+		sample.ICMP = &icmp
+		if icmp.Status == 0 {
+			return sample, false
+		}
+	}
+
+	c.pollSNMP(dev, &sample)
+	return sample, true
 }
 
 var (
@@ -230,30 +393,13 @@ func parsePingOutput(text string, defaultCount int) ICMPSample {
 }
 
 func (c *EdgeCollector) pollSNMP(dev DeviceTarget, sample *DeviceSample) {
-	port := dev.SNMPPort
-	if port == 0 {
-		port = 161
-	}
-	community := dev.Credentials.Community
-	if community == "" {
-		community = "public"
-	}
-
-	client := &gosnmp.GoSNMP{
-		Target:    dev.TargetIP,
-		Port:      port,
-		Community: community,
-		Version:   gosnmp.Version2c,
-		Timeout:   c.Timeout,
-		Retries:   1,
-	}
-
+	client := BuildSNMPClient(dev, c.Timeout)
 	if err := client.Connect(); err != nil {
 		return
 	}
 	defer func() { _ = client.Conn.Close() }()
 
-	// System & OS/SN inventory OIDs
+	// 1. System & OS/Hardware/SN inventory OIDs
 	baseOIDs := []string{
 		"1.3.6.1.2.1.1.1.0", // sysDescr
 		"1.3.6.1.2.1.1.2.0", // sysObjectID
@@ -293,13 +439,19 @@ func (c *EdgeCollector) pollSNMP(dev DeviceTarget, sample *DeviceSample) {
 		}
 	}
 
-	// IF-MIB 64-bit counters per mapped port
+	// 2. Full IF-MIB 64-bit counters (octets, unicast pkts, errors, oper status)
 	for _, p := range dev.Ports {
-		inOID := fmt.Sprintf("1.3.6.1.2.1.31.1.1.1.6.%d", p.IfIndex)
-		outOID := fmt.Sprintf("1.3.6.1.2.1.31.1.1.1.10.%d", p.IfIndex)
-		operOID := fmt.Sprintf("1.3.6.1.2.1.2.2.1.8.%d", p.IfIndex)
+		oids := []string{
+			fmt.Sprintf("1.3.6.1.2.1.31.1.1.1.6.%d", p.IfIndex),  // ifHCInOctets
+			fmt.Sprintf("1.3.6.1.2.1.31.1.1.1.10.%d", p.IfIndex), // ifHCOutOctets
+			fmt.Sprintf("1.3.6.1.2.1.2.2.1.8.%d", p.IfIndex),     // ifOperStatus
+			fmt.Sprintf("1.3.6.1.2.1.31.1.1.1.7.%d", p.IfIndex),  // ifHCInUcastPkts
+			fmt.Sprintf("1.3.6.1.2.1.31.1.1.1.11.%d", p.IfIndex), // ifHCOutUcastPkts
+			fmt.Sprintf("1.3.6.1.2.1.2.2.1.14.%d", p.IfIndex),    // ifInErrors
+			fmt.Sprintf("1.3.6.1.2.1.2.2.1.20.%d", p.IfIndex),    // ifOutErrors
+		}
 
-		res, err := client.Get([]string{inOID, outOID, operOID})
+		res, err := client.Get(oids)
 		if err != nil || len(res.Variables) < 2 {
 			continue
 		}
@@ -312,8 +464,91 @@ func (c *EdgeCollector) pollSNMP(dev DeviceTarget, sample *DeviceSample) {
 		if len(res.Variables) >= 3 {
 			ps.OperStatus = int(gosnmp.ToBigInt(res.Variables[2].Value).Int64())
 		}
+		if len(res.Variables) >= 5 {
+			ps.InUcastPkts = gosnmp.ToBigInt(res.Variables[3].Value).Uint64()
+			ps.OutUcastPkt = gosnmp.ToBigInt(res.Variables[4].Value).Uint64()
+		}
+		if len(res.Variables) >= 7 {
+			ps.InErrors = gosnmp.ToBigInt(res.Variables[5].Value).Uint64()
+			ps.OutErrors = gosnmp.ToBigInt(res.Variables[6].Value).Uint64()
+		}
 		sample.Ports = append(sample.Ports, ps)
 	}
+
+	// 3. Processors / CPU OIDs
+	for _, proc := range dev.Processors {
+		if proc.OID == "" {
+			continue
+		}
+		res, err := client.Get([]string{proc.OID})
+		if err != nil || len(res.Variables) == 0 {
+			continue
+		}
+		prec := proc.Precision
+		if prec <= 0 {
+			prec = 1
+		}
+		usage := float64(gosnmp.ToBigInt(res.Variables[0].Value).Int64()) / float64(prec)
+		sample.Processors = append(sample.Processors, ProcessorSample{
+			ProcessorID: proc.ProcessorID,
+			Type:        proc.Type,
+			Index:       proc.Index,
+			Usage:       usage,
+		})
+	}
+
+	// 4. Mempools / RAM OIDs
+	for _, mem := range dev.Mempools {
+		if mem.UsedOID == "" || mem.FreeOID == "" {
+			continue
+		}
+		res, err := client.Get([]string{mem.UsedOID, mem.FreeOID})
+		if err != nil || len(res.Variables) < 2 {
+			continue
+		}
+		prec := uint64(mem.Precision)
+		if prec == 0 {
+			prec = 1
+		}
+		sample.Mempools = append(sample.Mempools, MempoolSample{
+			MempoolID: mem.MempoolID,
+			Type:      mem.Type,
+			Class:     mem.Class,
+			Index:     mem.Index,
+			Used:      gosnmp.ToBigInt(res.Variables[0].Value).Uint64() * prec,
+			Free:      gosnmp.ToBigInt(res.Variables[1].Value).Uint64() * prec,
+		})
+	}
+
+	// 5. Health Sensors (temperature, optical DOM, voltage, fan, power) with scaling
+	for _, s := range dev.Sensors {
+		if s.OID == "" {
+			continue
+		}
+		res, err := client.Get([]string{s.OID})
+		if err != nil || len(res.Variables) == 0 {
+			continue
+		}
+		rawVal := float64(gosnmp.ToBigInt(res.Variables[0].Value).Int64())
+		sample.Sensors = append(sample.Sensors, SensorSample{
+			SensorID: s.SensorID,
+			Class:    s.Class,
+			Type:     s.Type,
+			Index:    s.Index,
+			Value:    ScaleSensorValue(rawVal, s.Multiplier, s.Divisor),
+		})
+	}
+}
+
+// ScaleSensorValue applies LibreNMS sensor multiplier/divisor scaling safely.
+func ScaleSensorValue(raw, multiplier, divisor float64) float64 {
+	if multiplier == 0 {
+		multiplier = 1
+	}
+	if divisor == 0 {
+		divisor = 1
+	}
+	return (raw * multiplier) / divisor
 }
 
 func asString(v any) string {

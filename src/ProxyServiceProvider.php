@@ -4,14 +4,20 @@ declare(strict_types=1);
 
 namespace BadRush\Proxy;
 
+use BadRush\Proxy\Console\Commands\SweepStaleProxiesCommand;
 use BadRush\Proxy\Hooks\DeviceOverview;
 use BadRush\Proxy\Hooks\Menu;
 use BadRush\Proxy\Hooks\Settings;
+use BadRush\Proxy\Observers\DeviceProxySyncObserver;
 use BadRush\Proxy\Services\AlertSuppressionService;
 use BadRush\Proxy\Services\HmacChainVerifier;
+use BadRush\Proxy\Services\LibreNmsNativeSyncService;
 use BadRush\Proxy\Services\ManifestCompiler;
+use BadRush\Proxy\Services\PollerGroupSyncService;
 use BadRush\Proxy\Services\RrdReplayService;
 use Illuminate\Cache\RateLimiting\Limit;
+use Illuminate\Console\Scheduling\Schedule;
+use Illuminate\Database\Eloquent\Model;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\RateLimiter;
 use Illuminate\Support\ServiceProvider;
@@ -31,6 +37,7 @@ final class ProxyServiceProvider extends ServiceProvider
         $this->app->singleton(HmacChainVerifier::class);
         $this->app->singleton(ManifestCompiler::class);
         $this->app->singleton(AlertSuppressionService::class);
+        $this->app->singleton(PollerGroupSyncService::class);
         $this->app->singleton(RrdReplayService::class, static function (): RrdReplayService {
             return new RrdReplayService(
                 rrdDir: (string) config('librenms-proxy.rrd_dir', '/opt/librenms/rrd'),
@@ -40,6 +47,7 @@ final class ProxyServiceProvider extends ServiceProvider
                     : null,
             );
         });
+        $this->app->singleton(LibreNmsNativeSyncService::class);
     }
 
     public function boot(): void
@@ -55,6 +63,30 @@ final class ProxyServiceProvider extends ServiceProvider
         $this->loadViewsFrom(__DIR__.'/../resources/views', self::PLUGIN_NAME);
         $this->loadRoutesFrom(__DIR__.'/../routes/api.php');
         $this->loadRoutesFrom(__DIR__.'/../routes/web.php');
+
+        if ($this->app->runningInConsole()) {
+            $this->commands([
+                SweepStaleProxiesCommand::class,
+            ]);
+        }
+
+        $this->app->booted(function (): void {
+            if ($this->app->bound(Schedule::class)) {
+                /** @var Schedule $schedule */
+                $schedule = $this->app->make(Schedule::class);
+                $schedule->command('librenms-proxy:sweep-stale')
+                    ->everyMinute()
+                    ->withoutOverlapping();
+            }
+        });
+
+        // Attach native LibreNMS Device observer so `Devices -> Add Device` / `Edit Device`
+        // automatically routes devices assigned to a Proxy's Poller Group (default 0 = Master).
+        /** @var class-string $nativeDeviceClass */
+        $nativeDeviceClass = 'App\\Models\\Device';
+        if (class_exists($nativeDeviceClass) && is_subclass_of($nativeDeviceClass, Model::class)) {
+            $nativeDeviceClass::observe(DeviceProxySyncObserver::class);
+        }
 
         if ($this->app->bound(PluginManagerInterface::class)) {
             /** @var PluginManagerInterface $pluginManager */

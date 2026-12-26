@@ -39,7 +39,7 @@ final class DeviceOverview implements DeviceOverviewHook
             : null;
 
         return view("{$pluginName}::device-overview", [
-            'title' => 'Edge Proxy Status',
+            'title' => 'Proxy',
             'mapping' => $mapping,
             'settings' => $settings,
         ]);

@@ -160,6 +160,100 @@ final class RrdReplayService
         $this->runProcess($cmd);
     }
 
+    /**
+     * Ensure a native LibreNMS 26.x `uptime.rrd` exists (`DS:uptime:GAUGE`).
+     */
+    public function ensureUptimeRrd(string $rrdPath, int $startEpoch, int $step = 300, int $heartbeat = 600): void
+    {
+        if (is_file($rrdPath)) {
+            return;
+        }
+
+        $this->runProcess([
+            $this->rrdtoolBinary,
+            'create',
+            $rrdPath,
+            '--start',
+            (string) ($startEpoch - $step),
+            '--step',
+            (string) $step,
+            "DS:uptime:GAUGE:{$heartbeat}:0:U",
+            'RRA:AVERAGE:0.5:1:2016',
+            'RRA:MAX:0.5:1:2016',
+        ]);
+    }
+
+    /**
+     * Ensure a native LibreNMS 26.x `processor-*.rrd` exists (`DS:usage:GAUGE:-273:1000`).
+     */
+    public function ensureProcessorRrd(string $rrdPath, int $startEpoch, int $step = 300, int $heartbeat = 600): void
+    {
+        if (is_file($rrdPath)) {
+            return;
+        }
+
+        $this->runProcess([
+            $this->rrdtoolBinary,
+            'create',
+            $rrdPath,
+            '--start',
+            (string) ($startEpoch - $step),
+            '--step',
+            (string) $step,
+            "DS:usage:GAUGE:{$heartbeat}:-273:1000",
+            'RRA:AVERAGE:0.5:1:2016',
+            'RRA:MAX:0.5:1:2016',
+        ]);
+    }
+
+    /**
+     * Ensure a native LibreNMS 26.x `mempool-*.rrd` exists (`DS:used:GAUGE`, `DS:free:GAUGE`).
+     */
+    public function ensureMempoolRrd(string $rrdPath, int $startEpoch, int $step = 300, int $heartbeat = 600): void
+    {
+        if (is_file($rrdPath)) {
+            return;
+        }
+
+        $this->runProcess([
+            $this->rrdtoolBinary,
+            'create',
+            $rrdPath,
+            '--start',
+            (string) ($startEpoch - $step),
+            '--step',
+            (string) $step,
+            "DS:used:GAUGE:{$heartbeat}:0:U",
+            "DS:free:GAUGE:{$heartbeat}:0:U",
+            'RRA:AVERAGE:0.5:1:2016',
+            'RRA:MAX:0.5:1:2016',
+        ]);
+    }
+
+    /**
+     * Ensure a native LibreNMS 26.x `sensor-*.rrd` exists (`DS:sensor:GAUGE:U:U`).
+     */
+    public function ensureSensorRrd(string $rrdPath, int $startEpoch, int $step = 300, int $heartbeat = 600): void
+    {
+        if (is_file($rrdPath)) {
+            return;
+        }
+
+        $this->runProcess([
+            $this->rrdtoolBinary,
+            'create',
+            $rrdPath,
+            '--start',
+            (string) ($startEpoch - $step),
+            '--step',
+            (string) $step,
+            "DS:sensor:GAUGE:{$heartbeat}:U:U",
+            'RRA:AVERAGE:0.5:1:2016',
+            'RRA:MIN:0.5:1:2016',
+            'RRA:MAX:0.5:1:2016',
+        ]);
+    }
+
     public function lastUpdate(string $rrdPath): int
     {
         if (! is_file($rrdPath)) {

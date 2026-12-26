@@ -1,8 +1,10 @@
 package sync
 
 import (
+	"compress/gzip"
 	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -26,6 +28,7 @@ func TestWANOutageBufferingAndStrictChronologicalFIFOReplay(t *testing.T) {
 
 	var receivedSeqs []uint64
 	var receivedTimestamps []int64
+	var gzipCount int
 	expectedPrevHash := crypto.GenesisHash
 
 	central := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -40,14 +43,27 @@ func TestWANOutageBufferingAndStrictChronologicalFIFOReplay(t *testing.T) {
 			return
 		}
 
-		var body struct {
-			Seq         uint64 `json:"seq"`
-			CollectedAt int64  `json:"collected_at"`
-			PrevHash    string `json:"prev_hash"`
-			ChainHash   string `json:"chain_hash"`
-			PayloadRaw  string `json:"payload_raw"`
+		var reader io.Reader = r.Body
+		if r.Header.Get("Content-Encoding") == "gzip" {
+			gz, err := gzip.NewReader(r.Body)
+			if err != nil {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			defer gz.Close()
+			reader = gz
+			gzipCount++
 		}
-		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+
+		var body struct {
+			Seq           uint64                 `json:"seq"`
+			CollectedAt   int64                  `json:"collected_at"`
+			PrevHash      string                 `json:"prev_hash"`
+			ChainHash     string                 `json:"chain_hash"`
+			PayloadRaw    string                 `json:"payload_raw"`
+			Discontinuity *storage.Discontinuity `json:"discontinuity,omitempty"`
+		}
+		if err := json.NewDecoder(reader).Decode(&body); err != nil {
 			w.WriteHeader(http.StatusBadRequest)
 			return
 		}
@@ -82,8 +98,9 @@ func TestWANOutageBufferingAndStrictChronologicalFIFOReplay(t *testing.T) {
 	}
 	defer q.Close()
 
-	client := NewClient(central.URL, proxyUUID, token, "0.1.0-test", q)
+	client := NewClient(central.URL, proxyUUID, token, "0.2.0-test", q)
 	client.HTTP = central.Client()
+	client.ReconnectJitterMax = 0 // deterministic instant replay in tests
 
 	// 1. Simulate 12 polling cycles (1 hour at 5-minute step) while WAN is DOWN
 	t0 := time.Now().Unix() - 3600
@@ -126,7 +143,9 @@ func TestWANOutageBufferingAndStrictChronologicalFIFOReplay(t *testing.T) {
 	if replayed != 13 {
 		t.Fatalf("expected 13 chronologically replayed batches, got %d", replayed)
 	}
-
+	if gzipCount != 13 {
+		t.Fatalf("expected all 13 batches gzip-compressed, got %d", gzipCount)
+	}
 	if cnt, _ := q.Count(ctx); cnt != 0 {
 		t.Fatalf("expected 0 remaining batches after full drain, got %d", cnt)
 	}

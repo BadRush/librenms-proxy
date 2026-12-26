@@ -3,12 +3,25 @@
 return [
     /*
     |--------------------------------------------------------------------------
-    | Dedicated Poller Group for Proxy-Managed Devices
+    | Dedicated Poller Group Isolation (1 Proxy = 1 Poller Group)
     |--------------------------------------------------------------------------
-    | Devices assigned to an edge proxy are isolated in this poller group so
-    | native LibreNMS pollers never write live timestamps during WAN outages.
+    | When `auto_poller_group` is enabled, each ProxyNode automatically creates
+    | its own native LibreNMS `poller_groups` entry so NOC engineers can select
+    | a Proxy directly in native `Devices -> Add Device` (default 0 = Master).
     */
+    'auto_poller_group' => (bool) env('LIBRENMS_PROXY_AUTO_POLLER_GROUP', true),
     'poller_group_id' => (int) env('LIBRENMS_PROXY_POLLER_GROUP', 99),
+    'auto_alert_schedule' => (bool) env('LIBRENMS_PROXY_AUTO_ALERT_SCHEDULE', true),
+
+    /*
+    |--------------------------------------------------------------------------
+    | Ingest Execution Mode (`sync` | `queue`)
+    |--------------------------------------------------------------------------
+    | Use `queue` with Redis workers in multi-branch production so RRD/DB replay
+    | runs ordered per-proxy via WithoutOverlapping without blocking PHP-FPM.
+    */
+    'ingest_mode' => env('LIBRENMS_PROXY_INGEST_MODE', 'sync'),
+    'queue_name' => env('LIBRENMS_PROXY_QUEUE', 'default'),
 
     /*
     |--------------------------------------------------------------------------

@@ -15,16 +15,17 @@ import (
 	proxysync "github.com/BadRush/librenms-proxy/agent/internal/sync"
 )
 
-const agentVersion = "0.1.0"
+const agentVersion = "0.2.0"
 
 func main() {
 	centralURL := flag.String("central-url", envOrDefault("LIBRENMS_PROXY_CENTRAL_URL", "https://librenms.local"), "Central LibreNMS HTTPS URL")
-	proxyUUID := flag.String("proxy-uuid", envOrDefault("LIBRENMS_PROXY_UUID", ""), "Branch Proxy UUID")
-	bearerToken := flag.String("token", envOrDefault("LIBRENMS_PROXY_TOKEN", ""), "Branch Proxy Bearer Token")
-	signingSecret := flag.String("signing-secret", envOrDefault("LIBRENMS_PROXY_SIGNING_SECRET", ""), "Branch Proxy HMAC-SHA256 Signing Secret")
+	proxyUUID := flag.String("proxy-uuid", envOrDefault("LIBRENMS_PROXY_UUID", ""), "Proxy UUID")
+	bearerToken := flag.String("token", envOrDefault("LIBRENMS_PROXY_TOKEN", ""), "Proxy Bearer Token")
+	signingSecret := flag.String("signing-secret", envOrDefault("LIBRENMS_PROXY_SIGNING_SECRET", ""), "Proxy HMAC-SHA256 Signing Secret")
 	dbPath := flag.String("db", envOrDefault("LIBRENMS_PROXY_DB", "/var/lib/librenms-proxy/buffer.db"), "Local SQLite WAL buffer path")
-	retentionDays := flag.Int("retention-days", 14, "Offline SQLite buffer retention in days")
-	maxDiskMB := flag.Int("max-disk-mb", 2048, "Maximum SQLite buffer disk usage in MB")
+	retentionDays := flag.Int("retention-days", 14, "Offline local buffer retention in days")
+	maxDiskMB := flag.Int("max-disk-mb", 2048, "Maximum local buffer disk usage in MB")
+	workers := flag.Int("workers", 0, "Concurrent poll workers (0 = auto: 8 micro / 32 full)")
 	flag.Parse()
 
 	if *proxyUUID == "" || *bearerToken == "" || *signingSecret == "" {
@@ -33,17 +34,24 @@ func main() {
 
 	q, err := storage.Open(*dbPath, *proxyUUID, *signingSecret, *retentionDays, *maxDiskMB)
 	if err != nil {
-		log.Fatalf("failed to open SQLite WAL queue: %v", err)
+		log.Fatalf("failed to open local WAL buffer: %v", err)
 	}
 	defer q.Close()
 
 	client := proxysync.NewClient(*centralURL, *proxyUUID, *bearerToken, agentVersion, q)
-	collector := poller.NewEdgeCollector(3 * time.Second)
+	collector := poller.NewEdgeCollectorWithWorkers(3*time.Second, *workers)
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
 	log.Printf("librenms-proxy-agent v%s started (uuid=%s, db=%s)", agentVersion, *proxyUUID, *dbPath)
+
+	// Immediate initial check-in (non-fatal if starting offline)
+	if hb, err := client.Heartbeat(ctx); err != nil {
+		log.Printf("initial check-in deferred (offline mode): %v", err)
+	} else if hb.ClockStatus != "ok" {
+		log.Printf("WARNING: time drift=%ds (%s) — check NTP/chronyd", hb.ClockSkewSec, hb.ClockStatus)
+	}
 
 	pollInterval := 300 * time.Second
 	manifest, updated, err := client.RefreshManifest(ctx)
@@ -70,11 +78,11 @@ func main() {
 		case <-heartbeatTicker.C:
 			hb, err := client.Heartbeat(ctx)
 			if err != nil {
-				log.Printf("heartbeat failed (WAN offline?): %v", err)
+				log.Printf("check-in failed (WAN offline?): %v", err)
 				continue
 			}
 			if hb.ClockStatus != "ok" {
-				log.Printf("WARNING: NTP clock skew=%ds (%s) — check chrony/ntpd!", hb.ClockSkewSec, hb.ClockStatus)
+				log.Printf("WARNING: time drift=%ds (%s) — check NTP/chronyd", hb.ClockSkewSec, hb.ClockStatus)
 			}
 			if manifest == nil || hb.ManifestVersion > manifest.ManifestVersion {
 				if m, _, mErr := client.RefreshManifest(ctx); mErr == nil && m != nil {
@@ -91,9 +99,9 @@ func main() {
 				}
 			}
 			if replayed, dErr := client.DrainFIFO(ctx, 50); dErr != nil {
-				log.Printf("FIFO replay paused after %d batches: %v", replayed, dErr)
+				log.Printf("sync paused after %d cycles: %v", replayed, dErr)
 			} else if replayed > 0 {
-				log.Printf("replayed %d chronological batches to Central", replayed)
+				log.Printf("synced %d buffered cycles to Central", replayed)
 			}
 
 		case <-pollTicker.C:
@@ -113,15 +121,15 @@ func main() {
 			}
 			queued, err := q.Enqueue(ctx, now, raw)
 			if err != nil {
-				log.Printf("sqlite WAL enqueue error: %v", err)
+				log.Printf("local WAL enqueue error: %v", err)
 				continue
 			}
 			log.Printf("buffered local poll seq=%d (%d devices)", queued.Seq, len(batchPayload.Samples))
 
 			if replayed, dErr := client.DrainFIFO(ctx, 50); dErr != nil {
-				log.Printf("central unreachable; batch seq=%d safely persisted in SQLite WAL (%v)", queued.Seq, dErr)
+				log.Printf("central unreachable; cycle seq=%d safely stored locally (%v)", queued.Seq, dErr)
 			} else if replayed > 0 {
-				log.Printf("synced %d batches to Central (latest seq=%d)", replayed, queued.Seq)
+				log.Printf("synced %d cycles to Central (latest seq=%d)", replayed, queued.Seq)
 			}
 		}
 	}

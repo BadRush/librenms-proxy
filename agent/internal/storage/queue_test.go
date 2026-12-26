@@ -80,4 +80,27 @@ func TestSQLiteWALQueueFIFOPersistenceAndChainIntegrity(t *testing.T) {
 	if err != nil || remaining != 2 {
 		t.Fatalf("expected 2 remaining batches, got %d (err=%v)", remaining, err)
 	}
+
+	// Test retention pruning discontinuity marker + ResetChain
+	pruned, err := q2.PruneOldest(ctx, 1)
+	if err != nil || pruned != 1 {
+		t.Fatalf("expected 1 pruned batch, got %d err=%v", pruned, err)
+	}
+	disc, err := q2.PendingDiscontinuity(ctx)
+	if err != nil || disc == nil || disc.DroppedFromSeq != 4 || disc.DroppedToSeq != 4 || disc.DroppedCount != 1 {
+		t.Fatalf("unexpected discontinuity: %+v err=%v", disc, err)
+	}
+	if err := q2.ClearDiscontinuity(ctx); err != nil {
+		t.Fatalf("clear discontinuity: %v", err)
+	}
+	if err := q2.ResetChain(ctx, 3); err != nil {
+		t.Fatalf("reset chain: %v", err)
+	}
+	gen, err := q2.ChainGeneration(ctx)
+	if err != nil || gen != 3 {
+		t.Fatalf("expected chain generation 3, got %d err=%v", gen, err)
+	}
+	if cnt, _ := q2.Count(ctx); cnt != 0 {
+		t.Fatalf("expected 0 batches after ResetChain, got %d", cnt)
+	}
 }
