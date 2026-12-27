@@ -2,7 +2,9 @@
 
 declare(strict_types=1);
 
+use BadRush\Proxy\Http\Controllers\EcosystemApiController;
 use BadRush\Proxy\Http\Controllers\ProxyUiController;
+use BadRush\Proxy\Http\Middleware\AuthenticateEcosystemRead;
 use Illuminate\Support\Facades\Route;
 
 /** @var list<string> $webMiddleware */
@@ -30,4 +32,18 @@ Route::prefix('plugins/librenms-proxy')
         Route::post('/scans/{subnetScan}/enroll', [ProxyUiController::class, 'enrollScanCandidates'])->name('librenms-proxy.scans.enroll');
 
         Route::post('/alert-rules/install', [ProxyUiController::class, 'installRecommendedAlertRules'])->name('librenms-proxy.alert-rules.install');
+    });
+
+// Read-only Cross-Plugin Ecosystem API (for weathermap-v2, librenms-grapher, & NOC TV Kiosk)
+Route::prefix('plugins/librenms-proxy/api/ecosystem')
+    ->middleware(['web', AuthenticateEcosystemRead::class, 'throttle:librenms-proxy-api'])
+    ->group(function (): void {
+        Route::get('/summary', [EcosystemApiController::class, 'summary'])->name('librenms-proxy.ecosystem.summary');
+        Route::get('/branches', [EcosystemApiController::class, 'branches'])->name('librenms-proxy.ecosystem.branches');
+        Route::get('/devices', [EcosystemApiController::class, 'devices'])->name('librenms-proxy.ecosystem.devices');
+        Route::get('/devices/{deviceId}', [EcosystemApiController::class, 'device'])
+            ->whereNumber('deviceId')
+            ->name('librenms-proxy.ecosystem.device');
+        Route::get('/topology', [EcosystemApiController::class, 'topology'])->name('librenms-proxy.ecosystem.topology');
+        Route::get('/grapher', [EcosystemApiController::class, 'grapher'])->name('librenms-proxy.ecosystem.grapher');
     });

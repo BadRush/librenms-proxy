@@ -65,6 +65,8 @@ final class LibreNmsNativeSyncService
 
         $hasDevicesTable = Schema::hasTable('devices');
         $hasLastPingColumn = $hasDevicesTable && Schema::hasColumn('devices', 'last_ping');
+        $hasStatusColumn = $hasDevicesTable && Schema::hasColumn('devices', 'status');
+        $hasStatusReasonColumn = $hasDevicesTable && Schema::hasColumn('devices', 'status_reason');
         $hasPortsTable = Schema::hasTable('ports');
         $hasProcessorsTable = Schema::hasTable('processors');
         $hasMempoolsTable = Schema::hasTable('mempools');
@@ -129,8 +131,12 @@ final class LibreNmsNativeSyncService
                 );
                 $applied += $res['applied'];
 
-                $deviceUpdates['status'] = $icmpStatus > 0 ? 1 : 0;
-                $deviceUpdates['status_reason'] = $icmpStatus > 0 ? '' : 'icmp';
+                if ($hasStatusColumn) {
+                    $deviceUpdates['status'] = $icmpStatus > 0 ? 1 : 0;
+                }
+                if ($hasStatusReasonColumn) {
+                    $deviceUpdates['status_reason'] = $icmpStatus > 0 ? '' : 'icmp';
+                }
                 if ($hasLastPingColumn) {
                     $deviceUpdates['last_ping'] = Carbon::createFromTimestamp($ts)->toDateTimeString();
                 }
@@ -365,6 +371,24 @@ final class LibreNmsNativeSyncService
 
             // 9. Sync native `devices.last_polled` & device state
             if ($hasDevicesTable && $deviceId !== null) {
+                if (! array_key_exists('status', $deviceUpdates)) {
+                    $hasSnmpPayload = (isset($sample['system']) && is_array($sample['system']) && $sample['system'] !== [])
+                        || (isset($sample['inventory']) && is_array($sample['inventory']) && $sample['inventory'] !== [])
+                        || (isset($sample['ports']) && is_array($sample['ports']) && $sample['ports'] !== [])
+                        || (isset($sample['processors']) && is_array($sample['processors']) && $sample['processors'] !== [])
+                        || (isset($sample['mempools']) && is_array($sample['mempools']) && $sample['mempools'] !== [])
+                        || (isset($sample['sensors']) && is_array($sample['sensors']) && $sample['sensors'] !== [])
+                        || (isset($sample['bgp_peers']) && is_array($sample['bgp_peers']) && $sample['bgp_peers'] !== []);
+
+                    if ($hasSnmpPayload) {
+                        if ($hasStatusColumn) {
+                            $deviceUpdates['status'] = 1;
+                        }
+                        if ($hasStatusReasonColumn) {
+                            $deviceUpdates['status_reason'] = '';
+                        }
+                    }
+                }
                 $deviceUpdates['last_polled'] = Carbon::createFromTimestamp($ts)->toDateTimeString();
                 DB::table('devices')->where('device_id', $deviceId)->update($deviceUpdates);
             }

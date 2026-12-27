@@ -71,6 +71,8 @@ services:
     container_name: librenms-proxy-agent
     restart: unless-stopped
     cap_add: [NET_RAW]
+    sysctls:
+      net.ipv4.ping_group_range: "0 2147483647"
     read_only: true
     security_opt: [no-new-privileges:true]
     env_file: [.env]

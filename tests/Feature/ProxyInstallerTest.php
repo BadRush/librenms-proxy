@@ -21,6 +21,9 @@ final class ProxyInstallerTest extends TestCase
         $this->assertStringContainsString('text/x-shellscript', (string) $scriptResp->headers->get('Content-Type'));
         $scriptResp->assertSee('#!/usr/bin/env sh', false);
         $scriptResp->assertSee('librenms-proxy-agent', false);
+        $scriptResp->assertSee('BIN_DIR="${DATA_DIR}/bin"', false);
+        $scriptResp->assertSee('ln -sfn "$BIN_PATH" "$BIN_SYMLINK"', false);
+        $scriptResp->assertSee('Restart=always', false);
 
         // Create temporary fake binary mirror directory to test mirror + checksum
         $tmpDir = sys_get_temp_dir().'/lnp_mirror_'.uniqid();
@@ -62,6 +65,7 @@ final class ProxyInstallerTest extends TestCase
         $create->assertSee('Copy Script', false);
         $create->assertSee('https://nms.isp.local/api/proxy/v1/install.sh', false);
         $create->assertSee('cat > compose.yaml');
+        $create->assertSee('net.ipv4.ping_group_range: "0 2147483647"', false);
         $create->assertSee('docker compose up -d', false);
     }
 }

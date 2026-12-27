@@ -6,12 +6,12 @@
 #
 # Usage (as root or librenms user):
 #   sudo -u librenms sh deploy/install-central-plugin.sh
-#   sudo -u librenms sh deploy/install-central-plugin.sh '^0.4'
+#   sudo -u librenms sh deploy/install-central-plugin.sh '^0.8'
 # =============================================================================
 set -eu
 
 LIBRENMS_DIR="${LIBRENMS_DIR:-/opt/librenms}"
-VERSION_CONSTRAINT="${1:-^0.4}"
+VERSION_CONSTRAINT="${1:-^0.8}"
 
 log() {
     printf '[librenms-proxy-central] %s\n' "$1"

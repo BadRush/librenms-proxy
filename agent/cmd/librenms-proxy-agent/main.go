@@ -20,7 +20,7 @@ import (
 	"github.com/BadRush/librenms-proxy/agent/internal/updater"
 )
 
-const agentVersion = "0.7.0"
+const agentVersion = "0.8.0"
 
 func main() {
 	showVersion := flag.Bool("version", false, "Print agent version and exit")
@@ -94,6 +94,9 @@ func main() {
 	}
 
 	log.Printf("librenms-proxy-agent v%s started (uuid=%s, db=%s)", agentVersion, *proxyUUID, *dbPath)
+	if icmpErr := poller.CheckICMPCapability(ctx); icmpErr != nil {
+		log.Printf("WARNING: startup ICMP self-check failed (%v) — Docker requires `sysctls: net.ipv4.ping_group_range: \"0 2147483647\"`; systemd requires `AmbientCapabilities=CAP_NET_RAW`", icmpErr)
+	}
 
 	// Immediate initial check-in (non-fatal if starting offline)
 	if hb, err := client.Heartbeat(ctx); err != nil {

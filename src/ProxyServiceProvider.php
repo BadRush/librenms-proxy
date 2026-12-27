@@ -23,6 +23,7 @@ use BadRush\Proxy\Services\ManifestCompiler;
 use BadRush\Proxy\Services\NativeSnmpCredentialResolver;
 use BadRush\Proxy\Services\NativeYamlDiscoveryCompiler;
 use BadRush\Proxy\Services\PollerGroupSyncService;
+use BadRush\Proxy\Services\ProxyEcosystemService;
 use BadRush\Proxy\Services\ProxyQueueDrainService;
 use BadRush\Proxy\Services\RecommendedAlertRuleService;
 use BadRush\Proxy\Services\ReverseSnmpRelayService;
@@ -83,6 +84,8 @@ final class ProxyServiceProvider extends ServiceProvider
         $this->app->singleton(HistoryPruningService::class);
         $this->app->singleton(RecommendedAlertRuleService::class);
         $this->app->singleton(BulkDeviceOnboardingService::class);
+        $this->app->singleton(ProxyEcosystemService::class);
+        $this->app->alias(ProxyEcosystemService::class, 'librenms-proxy.ecosystem');
     }
 
     public function boot(): void

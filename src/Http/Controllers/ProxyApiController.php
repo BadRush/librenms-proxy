@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace BadRush\Proxy\Http\Controllers;
 
+use BadRush\Proxy\Events\ProxyBatchSynced;
 use BadRush\Proxy\Http\Middleware\AuthenticateProxy;
 use BadRush\Proxy\Jobs\ApplyProxyBatchJob;
 use BadRush\Proxy\Models\ProxyIngestBatch;
@@ -272,6 +273,15 @@ final class ProxyApiController
                 ApplyProxyBatchJob::dispatch($lockedNode->id)
                     ->onQueue((string) config('librenms-proxy.queue_name', 'default'))
                     ->afterCommit();
+            } else {
+                ProxyBatchSynced::dispatch(
+                    $lockedNode->id,
+                    $lockedNode->site_code,
+                    $seq,
+                    $appliedRrdUpdates,
+                    $appliedEvents,
+                    time(),
+                );
             }
 
             $lockedNode->forceFill([

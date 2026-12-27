@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace BadRush\Proxy\Services;
 
+use BadRush\Proxy\Events\ProxyBatchSynced;
 use BadRush\Proxy\Jobs\ApplyProxyBatchJob;
 use BadRush\Proxy\Models\ProxyIngestBatch;
 use BadRush\Proxy\Models\ProxyNode;
@@ -130,6 +131,15 @@ final class ProxyQueueDrainService
                     'applied_at' => now(),
                     'error_message' => null,
                 ])->save();
+
+                ProxyBatchSynced::dispatch(
+                    $node->id,
+                    $node->site_code,
+                    $batch->seq,
+                    $res['applied_rrd_updates'],
+                    $res['applied_events'],
+                    time(),
+                );
 
                 $processed++;
             } catch (Throwable $e) {

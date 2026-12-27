@@ -169,9 +169,57 @@ flowchart LR
 
 ---
 
+## Fitur #9 (`v0.8.0`) — Cross-Plugin Ecosystem Integration (Hybrid 3-Layer Zero-Coupling)
+
+- **Status:** Implementasi selesai & terverifikasi lokal (menunggu penyelesaian Core Production Fixes #1–#9 sebelum rilis `v0.8.0`).
+- **Komponen:**
+  - Layer 1 (Laravel Domain Events): `ProxyWentOffline`, `ProxyRecovered`, `ProxyBatchSynced`.
+  - Layer 2 (Read-Only PHP Contract): `ProxyEcosystemService` (alias `'librenms-proxy.ecosystem'`).
+  - Layer 3 (Read-Only JSON API): `/plugins/librenms-proxy/api/ecosystem/{summary,branches,devices,devices/{deviceId},topology,grapher}` dengan dual-mode auth (sesi LibreNMS + optional token Kiosk/NOC `LIBRENMS_PROXY_ECOSYSTEM_TOKEN`).
+  - Panduan integrasi untuk `badrush/weathermap-v2` & `badrush/librenms-grapher`: [ECOSYSTEM_INTEGRATION.md](./ECOSYSTEM_INTEGRATION.md).
+
+---
+
+## Core Production Audit Fixes (Target Pre-`v0.8.0`)
+
+Hasil audit kode PHP/Go terhadap schema & source code **`librenms/librenms:26.11.0`** mengidentifikasi 9 perbaikan inti yang perlu diselesaikan + dilengkapi regression tests sebelum rilis `v0.8.0`:
+
+### CRITICAL
+- [ ] **#1 Timezone `alert_schedule` UTC (`src/Services/AlertSuppressionService.php`):**
+  LibreNMS 26.11 `AlertSchedule::scopeIsActive()` membandingkan `start`/`end` terhadap `CarbonImmutable::now('UTC')`. Ubah penulisan `start` & `end` (saat open & close maintenance) ke `->copy()->utc()->toDateTimeString()` agar server non-UTC tidak mengalami keterlambatan aktivasi.
+- [ ] **#2 Self-deadlock Alert Rule `'Proxy WAN Unreachable'` (`src/Services/RecommendedAlertRuleService.php`):**
+  LibreNMS `AlertRules::run()` men-skip seluruh rule pada device yang sedang masuk `alert_schedule` (`MaintenanceBehavior::SkipAlerts`). Arahkan anchor evaluasi `'Proxy WAN Unreachable'` & `'Proxy Ingest Batch Failed'` ke device Master (`poller_group = 0`, tidak pernah masuk maintenance window cabang).
+- [ ] **#3 Auto-create row native `devices` untuk onboarding Shared-IP, CSV Import, & Subnet Scan (`src/Http/Controllers/ProxyUiController.php`, `src/Services/BulkDeviceOnboardingService.php`):**
+  Saat `devices.hostname` belum ada, otomatis buat row minimal di tabel native `devices` (kompatibel STRICT mode LibreNMS 26.11: `hostname = logical_hostname`, `overwrite_ip = target_ip`, `poller_group = $pollerGroupId`, `status_reason = ''`, tanpa kolom SNMP legacy yang sudah di-drop di 26.11) lalu ikat `device_id` ke `ProxyDeviceMap`.
+- [ ] **#4 Hitung kolom rate/delta bandwidth pada tabel native `ports` (`src/Services/LibreNmsNativeSyncService.php`):**
+  Selain `ifInOctets`/`ifOutOctets`/`poll_time`, hitung dan perbarui `ifInOctets_prev`, `ifInOctets_delta`, `ifInOctets_rate`, `ifOutOctets_prev`, `ifOutOctets_delta`, `ifOutOctets_rate`, `ifInErrors_rate`, `ifOutErrors_rate`, `poll_prev`, dan `poll_period` (aman terhadap counter wrap/reset) agar kolom traffic bps UI LibreNMS & alert utilisasi port berfungsi.
+
+### HIGH
+- [ ] **#5 Go Agent Poller (`agent/internal/poller/poller.go` & `src/Services/LibreNmsNativeSyncService.php`):**
+  - Deteksi DOWN untuk device SNMP-only (`icmp_enabled = false`) saat SNMP gagal total + sinkronkan `devices.status` / `status_reason = 'snmp'` di Central.
+  - Guard `NoSuchObject` / `NoSuchInstance` / `Null` pada polling port, CPU, mempool, dan sensor agar tidak menulis `0` palsu ke RRD/DB.
+  - Fallback 32-bit `ifInOctets` (`.1.3.6.1.2.1.2.2.1.10`) / `ifOutOctets` (`.1.3.6.1.2.1.2.2.1.16`) ketika 64-bit `ifHC*` tidak tersedia.
+  - Parse nilai sensor OctetString float (mis. `"-18.42"`) selain integer/gauge.
+- [ ] **#6 Go Agent Discovery (`agent/internal/relay/relay.go`):**
+  - `executeGenericWalkPlan()`: fallback ke `client.Get([]string{base})` jika `BulkWalk` kosong agar scalar OID berakhiran `.0` dari `os_discovery/*.yaml` tertangkap.
+  - `discoverSensors()`: gunakan nilai signed `Int64` (bukan `pduUint64`) agar nilai sensor negatif tidak rusak.
+- [ ] **#7 Pisahkan Heartbeat loop dari Poll/Discovery/Scan (`agent/cmd/librenms-proxy-agent/main.go`):**
+  Jalankan `heartbeatTicker` (30s) secara non-blocking / terpisah dari `pollTicker` dan `discoveryTicker` (termasuk subnet scan `/24`) agar Central tidak salah menandai proxy `offline` saat beban polling tinggi.
+- [ ] **#8 Perbaiki Opt-In Auto-Update (`agent/internal/updater/updater.go`, `agent/cmd/librenms-proxy-agent/main.go`, `deploy/install-proxy.sh`):**
+  - Gunakan HTTP client khusus updater dengan timeout memadai (`180s`, bukan `15s` dari `client.HTTP`).
+  - Dukung fallback `CentralBaseURL` (`/api/proxy/v1/agent-binary/{arch}` + `.sha256`) sebelum GitHub Releases untuk cabang intranet/air-gapped.
+  - Sesuaikan path/izin systemd di `install-proxy.sh` agar mode opt-in `--auto-update` tidak terblokir `ProtectSystem=strict` pada `/usr/local/bin`.
+
+### MEDIUM
+- [ ] **#9 Konsistensi recovery state pada `POST /ingest` (`src/Http/Controllers/ProxyApiController.php`):**
+  Panggil `AlertSuppressionService::markRecoveredIfOffline($lockedNode)` ketika `ingest()` menerima batch dari proxy yang masih berstatus `offline` / `alerts_suppressed = true` agar `alert_schedule` langsung ditutup dan `ProxyRecovered` ter-dispatch tanpa menunggu heartbeat berikutnya.
+
+---
+
 ## Urutan Eksekusi
 
-1. **Wave A (`v0.5.0`)** — **Selesai & Rilis Live** (`f439fc1`, GitHub Releases + GHCR + Packagist `v0.5.0`).
-2. **Wave B (`v0.6.0`)** — **Selesai & Rilis Live** (`63b2acf`, GitHub Releases + GHCR + Packagist `v0.6.0`).
-3. **Wave C (`v0.7.0`)** — **Selesai & Terverifikasi Lokal** (Opt-in Self-Update + Bulk CSV & RFC1918 Subnet Onboarding; siap commit & rilis tag `v0.7.0`).
-4. **`v1.0.0` GA** — Setelah uji pilot lapangan Wave 1–3 lulus checklist [PRODUCTION_ROLLOUT_CHECKLIST.md](./PRODUCTION_ROLLOUT_CHECKLIST.md).
+1. **Wave A (`v0.5.0`)** — **Selesai & Rilis Live** (GitHub Releases + GHCR + Packagist `v0.5.0`).
+2. **Wave B (`v0.6.0`)** — **Selesai & Rilis Live** (GitHub Releases + GHCR + Packagist `v0.6.0`).
+3. **Wave C (`v0.7.0`)** — **Selesai & Rilis Live** (GitHub Releases + GHCR + Packagist `v0.7.0`).
+4. **Fitur #9 (`v0.8.0`) + Core Production Fixes (#1–#9)** — Fitur #9 selesai lokal; lanjutkan Core Production Fixes #1–#9 + regression tests sebelum rilis `v0.8.0`.
+5. **`v1.0.0` GA** — Setelah uji pilot lapangan Wave 1–3 lulus checklist [PRODUCTION_ROLLOUT_CHECKLIST.md](./PRODUCTION_ROLLOUT_CHECKLIST.md).

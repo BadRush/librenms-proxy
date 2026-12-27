@@ -2,7 +2,9 @@ package poller
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"log"
 	"math"
 	"os/exec"
 	"regexp"
@@ -205,10 +207,13 @@ type EdgeCollector struct {
 	Timeout time.Duration
 	Workers int
 
-	mu            sync.Mutex
-	lastReachable map[string]bool
-	lastBGPState  map[string]string
-	probeDeviceFn func(ctx context.Context, dev DeviceTarget, now int64) (DeviceSample, bool)
+	mu              sync.Mutex
+	lastReachable   map[string]bool
+	lastBGPState    map[string]string
+	lastPingErrLog  time.Time
+	probeDeviceFn   func(ctx context.Context, dev DeviceTarget, now int64) (DeviceSample, bool)
+	icmpProbeFn     func(ctx context.Context, targetIP string) (ICMPSample, error)
+	snmpPollFn      func(dev DeviceTarget, sample *DeviceSample)
 }
 
 func NewEdgeCollector(timeout time.Duration) *EdgeCollector {
@@ -226,6 +231,8 @@ func NewEdgeCollectorWithWorkers(timeout time.Duration, workers int) *EdgeCollec
 		lastBGPState:  make(map[string]string),
 	}
 	c.probeDeviceFn = c.pollSingleDevice
+	c.icmpProbeFn = c.probeICMP
+	c.snmpPollFn = c.pollSNMP
 	return c
 }
 
@@ -356,16 +363,102 @@ func (c *EdgeCollector) pollSingleDevice(ctx context.Context, dev DeviceTarget, 
 		Timestamp:       now,
 	}
 
+	icmpLocalErr := false
 	if dev.ICMPEnabled {
-		icmp := c.probeICMP(ctx, dev.TargetIP)
-		sample.ICMP = &icmp
-		if icmp.Status == 0 {
-			return sample, false
+		probeICMP := c.icmpProbeFn
+		if probeICMP == nil {
+			probeICMP = c.probeICMP
+		}
+		icmp, localErr := probeICMP(ctx, dev.TargetIP)
+		if localErr != nil {
+			icmpLocalErr = true
+			c.logLocalPingError(localErr)
+		} else {
+			sample.ICMP = &icmp
+			if icmp.Status == 0 {
+				return sample, false
+			}
 		}
 	}
 
-	c.pollSNMP(dev, &sample)
+	pollSNMP := c.snmpPollFn
+	if pollSNMP == nil {
+		pollSNMP = c.pollSNMP
+	}
+	pollSNMP(dev, &sample)
+
+	if icmpLocalErr {
+		return sample, hasSNMPData(sample)
+	}
 	return sample, true
+}
+
+func hasSNMPData(sample DeviceSample) bool {
+	return sample.System != nil ||
+		sample.Inventory != nil ||
+		len(sample.Ports) > 0 ||
+		len(sample.Processors) > 0 ||
+		len(sample.Mempools) > 0 ||
+		len(sample.Sensors) > 0 ||
+		len(sample.BGPPeers) > 0
+}
+
+func (c *EdgeCollector) logLocalPingError(err error) {
+	c.mu.Lock()
+	shouldLog := c.lastPingErrLog.IsZero() || time.Since(c.lastPingErrLog) >= 5*time.Minute
+	if shouldLog {
+		c.lastPingErrLog = time.Now()
+	}
+	c.mu.Unlock()
+
+	if shouldLog {
+		log.Printf("WARNING: local ICMP ping unavailable (%v) — falling back to SNMP polling; fix Docker with `sysctls: net.ipv4.ping_group_range: \"0 2147483647\"` or systemd with `AmbientCapabilities=CAP_NET_RAW`", err)
+	}
+}
+
+// CheckICMPCapability performs a quick loopback ICMP self-check at agent startup
+// so container/systemd capability misconfigurations are immediately visible in logs.
+func CheckICMPCapability(ctx context.Context) error {
+	pingCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+
+	out, err := exec.CommandContext(pingCtx, "ping", "-c", "1", "-W", "1", "127.0.0.1").CombinedOutput()
+	if err == nil {
+		return nil
+	}
+	compact := strings.Join(strings.Fields(string(out)), " ")
+	if isLocalPingExecError(string(out), err) {
+		if compact != "" {
+			return fmt.Errorf("ICMP ping permission/binary error: %s", compact)
+		}
+		return fmt.Errorf("ICMP ping permission/binary error: %w", err)
+	}
+	if compact != "" {
+		return fmt.Errorf("ICMP loopback ping failed: %v (%s)", err, compact)
+	}
+	return fmt.Errorf("ICMP loopback ping failed: %w", err)
+}
+
+func isLocalPingExecError(output string, err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, exec.ErrNotFound) {
+		return true
+	}
+	combined := strings.ToLower(output + " " + err.Error())
+	for _, needle := range []string{
+		"operation not permitted",
+		"permission denied",
+		"cap_net_raw",
+		"setuid",
+		"executable file not found",
+	} {
+		if strings.Contains(combined, needle) {
+			return true
+		}
+	}
+	return false
 }
 
 var (
@@ -373,17 +466,24 @@ var (
 	lossRegex = regexp.MustCompile(`(\d+)\s+packets transmitted,\s+(\d+)\s+(?:packets )?received`)
 )
 
-func (c *EdgeCollector) probeICMP(ctx context.Context, targetIP string) ICMPSample {
+func (c *EdgeCollector) probeICMP(ctx context.Context, targetIP string) (ICMPSample, error) {
 	const count = 2
 	pingCtx, cancel := context.WithTimeout(ctx, c.Timeout)
 	defer cancel()
 
 	out, err := exec.CommandContext(pingCtx, "ping", "-c", strconv.Itoa(count), "-W", "1", targetIP).CombinedOutput()
 	if err != nil {
-		return ICMPSample{Status: 0, RTTAvgMs: 0, Xmt: count, Rcv: 0, PacketLossPct: 100}
+		if isLocalPingExecError(string(out), err) {
+			compact := strings.Join(strings.Fields(string(out)), " ")
+			if compact != "" {
+				return ICMPSample{}, fmt.Errorf("%s", compact)
+			}
+			return ICMPSample{}, err
+		}
+		return ICMPSample{Status: 0, RTTAvgMs: 0, Xmt: count, Rcv: 0, PacketLossPct: 100}, nil
 	}
 
-	return parsePingOutput(string(out), count)
+	return parsePingOutput(string(out), count), nil
 }
 
 func parsePingOutput(text string, defaultCount int) ICMPSample {

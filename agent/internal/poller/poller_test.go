@@ -2,6 +2,8 @@ package poller
 
 import (
 	"context"
+	"errors"
+	"os/exec"
 	"testing"
 	"time"
 
@@ -224,5 +226,70 @@ func TestBGPStateTransitionsEmitOfflineEventsWithoutSpam(t *testing.T) {
 	evtUp := c.evaluateBGPTransition(dev, BGPPeerSample{PeerIP: "203.0.113.1", RemoteAS: 64512, State: "established"}, 1900)
 	if evtUp == nil || evtUp.EventType != "bgp_peer_up_offline" || evtUp.Severity != "info" {
 		t.Fatalf("expected bgp_peer_up_offline, got %+v", evtUp)
+	}
+}
+
+func TestIsLocalPingExecErrorDistinguishesPermissionFromNetworkTimeout(t *testing.T) {
+	if !isLocalPingExecError("ping: socktype: SOCK_RAW\nping: socket: Operation not permitted\nping: => missing cap_net_raw+p capability or setuid?", errors.New("exit status 2")) {
+		t.Fatalf("expected Operation not permitted / cap_net_raw output to be detected as local ping exec error")
+	}
+	if !isLocalPingExecError("", exec.ErrNotFound) {
+		t.Fatalf("expected exec.ErrNotFound to be detected as local ping exec error")
+	}
+	if isLocalPingExecError("--- 198.51.100.10 ping statistics ---\n2 packets transmitted, 0 received, 100% packet loss", errors.New("exit status 1")) {
+		t.Fatalf("normal 100%% packet loss timeout must NOT be classified as local ping exec error")
+	}
+	if isLocalPingExecError("", nil) {
+		t.Fatalf("nil error must return false")
+	}
+}
+
+func TestPollSingleDeviceFallsBackToSNMPOnlyOnLocalPingExecError(t *testing.T) {
+	dev := DeviceTarget{
+		DeviceMapID:     21,
+		LogicalHostname: "br-test-rtr01",
+		TargetIP:        "198.51.100.10",
+		ICMPEnabled:     true,
+	}
+
+	// Case 1: Local ping permission error -> omits false ICMP down sample and falls back to SNMP
+	c1 := NewEdgeCollectorWithWorkers(1*time.Second, 1)
+	snmpCalled := false
+	c1.icmpProbeFn = func(_ context.Context, _ string) (ICMPSample, error) {
+		return ICMPSample{}, errors.New("ping: socket: Operation not permitted")
+	}
+	c1.snmpPollFn = func(_ DeviceTarget, sample *DeviceSample) {
+		snmpCalled = true
+		sample.System = &SystemSample{UptimeTicks: 123456}
+		sample.Ports = []PortSample{{PortID: 2413, IfIndex: 1, InOctets: 100, OutOctets: 200}}
+	}
+
+	s1, up1 := c1.pollSingleDevice(context.Background(), dev, 1700000000)
+	if !snmpCalled {
+		t.Fatalf("expected SNMP polling fallback when local ping fails due to capability/permission")
+	}
+	if s1.ICMP != nil {
+		t.Fatalf("expected sample.ICMP to be omitted on local ping exec error, got %+v", s1.ICMP)
+	}
+	if !up1 || len(s1.Ports) != 1 {
+		t.Fatalf("expected reachable=true with SNMP ports populated, got up=%v ports=%d", up1, len(s1.Ports))
+	}
+
+	// Case 2: Normal network RTO (100% packet loss, no local exec error) -> skips SNMP and marks down
+	c2 := NewEdgeCollectorWithWorkers(1*time.Second, 1)
+	snmpCalledRTO := false
+	c2.icmpProbeFn = func(_ context.Context, _ string) (ICMPSample, error) {
+		return ICMPSample{Status: 0, Xmt: 2, Rcv: 0, PacketLossPct: 100}, nil
+	}
+	c2.snmpPollFn = func(_ DeviceTarget, _ *DeviceSample) {
+		snmpCalledRTO = true
+	}
+
+	s2, up2 := c2.pollSingleDevice(context.Background(), dev, 1700000300)
+	if snmpCalledRTO {
+		t.Fatalf("expected SNMP polling to be skipped when host is genuinely RTO over network")
+	}
+	if up2 || s2.ICMP == nil || s2.ICMP.Status != 0 {
+		t.Fatalf("expected reachable=false with ICMP status=0 on network RTO, got up=%v icmp=%+v", up2, s2.ICMP)
 	}
 }

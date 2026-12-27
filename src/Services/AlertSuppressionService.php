@@ -4,6 +4,8 @@ declare(strict_types=1);
 
 namespace BadRush\Proxy\Services;
 
+use BadRush\Proxy\Events\ProxyRecovered;
+use BadRush\Proxy\Events\ProxyWentOffline;
 use BadRush\Proxy\Models\ProxyNode;
 use BadRush\Proxy\Models\ProxyOfflineEvent;
 use Carbon\CarbonInterface;
@@ -72,6 +74,22 @@ final class AlertSuppressionService
 
             $this->writeNativeEventlog(null, $message, 'proxy', 5, $reference);
 
+            $affectedDeviceIds = $node->deviceMaps()
+                ->whereNotNull('device_id')
+                ->pluck('device_id')
+                ->map(static fn (mixed $id): int => (int) $id)
+                ->all();
+
+            ProxyWentOffline::dispatch(
+                $node->id,
+                $node->proxy_uuid,
+                $node->site_code,
+                $node->name,
+                $reference->getTimestamp(),
+                $scheduleId,
+                $affectedDeviceIds,
+            );
+
             $marked[] = $node;
         }
 
@@ -123,6 +141,16 @@ final class AlertSuppressionService
             ]);
 
             $this->writeNativeEventlog(null, $message, 'proxy', 1, $reference);
+
+            ProxyRecovered::dispatch(
+                $node->id,
+                $node->proxy_uuid,
+                $node->site_code,
+                $node->name,
+                $downtimeSec,
+                (int) $node->queued_batches,
+                $reference->getTimestamp(),
+            );
         }
 
         return $wasOffline;

@@ -17,23 +17,28 @@ sudo su - librenms
 cd /opt/librenms
 
 # 1. Pasang langsung dari Packagist (otomatis aman dari daily.sh, tercatat di composer.plugins.json)
-./lnms plugin:add badrush/librenms-proxy '^0.4'
+./lnms plugin:add badrush/librenms-proxy '^0.8'
 
 # 2. Tambahkan konfigurasi env opsional (lihat .env.example) ke /opt/librenms/.env
-#    LIBRENMS_PROXY_INGEST_MODE=queue   # rekomendasi multi-branch besar (dengan Redis worker)
-#    LIBRENMS_PROXY_TOPBAR_MENU=true    # tampilkan menu Proxies di Topbar sebelah Alerts
+#    LIBRENMS_PROXY_INGEST_MODE=queue              # rekomendasi multi-branch besar (dengan Redis worker)
+#    LIBRENMS_PROXY_TOPBAR_MENU=true               # tampilkan menu Proxies di Topbar sebelah Alerts
+#    LIBRENMS_PROXY_RRDCACHED=unix:/run/rrdcached.sock  # samakan dengan config rrdcached LibreNMS
 
 # 3. Jalankan migrasi, aktifkan Poller Group native, & bersihkan cache Laravel
 ./lnms migrate --force
 ./lnms config:set distributed_poller true
 ./lnms config:set distributed_poller_group 0
 ./lnms plugin:enable librenms-proxy
-php artisan optimize:clear
+php artisan config:clear
 
 # 4. Verifikasi kesehatan plugin & LibreNMS
 php artisan librenms-proxy:health
 ./validate.php
 ```
+
+> **Tip Operasional (`rrdcached` & Scheduler):**
+> - Karena `distributed_poller = true` diaktifkan, `./validate.php` mewajibkan `rrdcached` aktif. Gunakan **local Unix socket** (`unix:/run/rrdcached.sock` dengan `rrdcached -s librenms -m 660 -U librenms -G librenms -B -R -l unix:/run/rrdcached.sock -b /opt/librenms/rrd/`), lalu set `./lnms config:set rrdcached unix:/run/rrdcached.sock` **dan** `LIBRENMS_PROXY_RRDCACHED=unix:/run/rrdcached.sock` di `/opt/librenms/.env` (socket lokal mendukung path absolut milik `RrdReplayService` tanpa error TCP `-B`).
+> - Setelah mengubah `.env`, gunakan `php artisan config:clear` (bukan `optimize:clear`) agar cache timestamp `librenms-scheduler.timer` tidak ikut ter-reset sementara.
 
 *(Alternatif offline/staging VCS: `./scripts/composer_wrapper.php config --global repositories.librenms-proxy vcs https://github.com/BadRush/librenms-proxy`.)*
 
@@ -117,7 +122,7 @@ Sebelum masuk produksi penuh, jalankan checklist pilot ini pada **1 Branch Besar
 | `429 rate_limited` saat burst recovery | Banyak batch offline di-replay bersamaan melebihi `LIBRENMS_PROXY_API_RATE_LIMIT`. | Agent v0.4.0 otomatis menghormati header `Retry-After` + jitter. Untuk cabang sangat besar, naikkan `LIBRENMS_PROXY_API_RATE_LIMIT` dan aktifkan `LIBRENMS_PROXY_INGEST_MODE=queue`. |
 | `422` / `413` payload korup atau terlalu besar | Batch melebihi batas `LIBRENMS_PROXY_MAX_INGEST_BYTES` (`8 MiB`) atau payload rusak. | Agent v0.4.0 otomatis memindahkan batch tersebut ke tabel SQLite `quarantine_batches` dan melanjutkan `seq` berikutnya via signed discontinuity checkpoint agar antrean tidak macet. |
 | Grafik RRD masih `NaN` setelah replay | Poller native LibreNMS ternyata ikut mem-poll `poller_group` milik Proxy. | Pastikan setiap `Proxy: <Branch>` memiliki `poller_group_id` terisolasi yang tidak di-poll oleh worker native. |
-| `ping` gagal (`Operation not permitted`) | Container/systemd tidak memiliki `CAP_NET_RAW`. | Pastikan `cap_add: [NET_RAW]` pada Docker atau `AmbientCapabilities=CAP_NET_RAW` pada unit systemd. |
+| `ping` gagal (`Operation not permitted`) | Container non-root (`uid=10001`) dengan `no-new-privileges:true` memblokir file capability `/bin/ping`, atau unit systemd tidak memiliki `CAP_NET_RAW`. | Pada Docker Compose, pastikan `cap_add: [NET_RAW]` **dan** `sysctls: { net.ipv4.ping_group_range: "0 2147483647" }` terpasang (lepas `sysctls` jika memakai `network_mode: host`). Pada systemd, pastikan `AmbientCapabilities=CAP_NET_RAW`. |
 
 ---
 

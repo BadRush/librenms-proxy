@@ -27,6 +27,7 @@ use Illuminate\Support\Carbon;
  * @property string|null $detected_serial
  * @property Carbon|null $last_discovered_at
  * @property bool $enabled
+ * @property-read ProxyNode|null $proxyNode
  */
 class ProxyDeviceMap extends Model
 {

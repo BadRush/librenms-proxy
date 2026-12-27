@@ -46,14 +46,15 @@ sudo su - librenms
 cd /opt/librenms
 
 # 1. Pasang langsung dari Packagist (otomatis tercatat di composer.plugins.json)
-./lnms plugin:add badrush/librenms-proxy '^0.4'
+./lnms plugin:add badrush/librenms-proxy '^0.8'
 
 # 2. Migrasi DB & aktifkan dropdown Poller Group pada native Devices -> Add Device
 ./lnms migrate --force
 ./lnms config:set distributed_poller true
 ./lnms config:set distributed_poller_group 0
+./lnms config:set rrdcached unix:/run/rrdcached.sock
 ./lnms plugin:enable librenms-proxy
-php artisan optimize:clear
+php artisan config:clear
 
 # 3. Verifikasi kesehatan plugin & core LibreNMS
 php artisan librenms-proxy:health
@@ -61,7 +62,7 @@ php artisan librenms-proxy:health
 ```
 
 **Verifikasi Nightly `daily.sh` (H+1 pagi):**
-- [ ] Pastikan `composer.plugins.json` masih memuat `"badrush/librenms-proxy": "^0.4"`.
+- [ ] Pastikan `composer.plugins.json` masih memuat `"badrush/librenms-proxy": "^0.8"`.
 - [ ] Pastikan menu Topbar **Proxies** dan `php artisan librenms-proxy:health` tetap `HEALTHY` setelah `daily.sh` selesai.
 
 ---

@@ -8,12 +8,14 @@ use BadRush\Proxy\Models\ProxyDeviceMap;
 use BadRush\Proxy\Models\ProxyNode;
 use BadRush\Proxy\Models\ProxyOfflineEvent;
 use BadRush\Proxy\Services\HmacChainVerifier;
+use BadRush\Proxy\Services\LibreNmsNativeSyncService;
 use BadRush\Proxy\Services\ManifestCompiler;
 use BadRush\Proxy\Services\PollerGroupSyncService;
 use BadRush\Proxy\Tests\TestCase;
 use Illuminate\Database\Schema\Blueprint;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Schema;
+use Illuminate\Support\Str;
 
 final class NativeIntegrationTest extends TestCase
 {
@@ -31,6 +33,7 @@ final class NativeIntegrationTest extends TestCase
             $table->string('overwrite_ip')->nullable();
             $table->integer('poller_group')->default(0);
             $table->integer('status')->default(1);
+            $table->string('status_reason')->default('');
             $table->unsignedBigInteger('uptime')->nullable();
             $table->string('os')->nullable();
             $table->string('hardware')->nullable();
@@ -344,5 +347,56 @@ final class NativeIntegrationTest extends TestCase
             ->assertJsonPath('discontinuity_acknowledged', true);
 
         self::assertSame(1, ProxyOfflineEvent::query()->where('event_type', 'buffer_retention_pruned')->count());
+    }
+
+    public function test_snmp_only_sample_without_icmp_recovers_native_device_status(): void
+    {
+        $this->createSimulatedLibreNmsTables();
+
+        $node = ProxyNode::query()->create([
+            'proxy_uuid' => (string) Str::uuid(),
+            'name' => 'Branch Edge Proxy',
+            'site_code' => 'br-edge-01',
+            'tier' => 'micro',
+            'token_hash' => hash('sha256', 'tok-edge-1'),
+            'signing_secret' => 'sec-edge-1',
+            'status' => 'online',
+        ]);
+
+        $deviceId = DB::table('devices')->insertGetId([
+            'hostname' => 'br-edge-rtr01',
+            'status' => 0,
+            'status_reason' => 'icmp',
+            'poller_group' => 1,
+        ]);
+
+        ProxyDeviceMap::query()->create([
+            'proxy_node_id' => $node->id,
+            'device_id' => $deviceId,
+            'logical_hostname' => 'br-edge-rtr01',
+            'target_ip' => '198.51.100.10',
+            'enabled' => true,
+        ]);
+
+        $ts = (int) (floor(time() / 300) * 300) - 300;
+        $sync = app(LibreNmsNativeSyncService::class);
+        $res = $sync->applyBatch($node, [[
+            'logical_hostname' => 'br-edge-rtr01',
+            'ts' => $ts,
+            'system' => ['uptime_ticks' => 174866400],
+            'ports' => [[
+                'port_id' => 2413,
+                'in_octets' => 100000,
+                'out_octets' => 200000,
+            ]],
+        ]]);
+
+        self::assertGreaterThanOrEqual(2, $res['applied_rrd_updates']);
+
+        $deviceRow = DB::table('devices')->where('device_id', $deviceId)->first();
+        self::assertNotNull($deviceRow);
+        self::assertSame(1, (int) $deviceRow->status);
+        self::assertSame('', (string) $deviceRow->status_reason);
+        self::assertSame(1748664, (int) $deviceRow->uptime);
     }
 }

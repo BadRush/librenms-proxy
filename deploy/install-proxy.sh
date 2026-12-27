@@ -10,10 +10,12 @@ set -eu
 REPO="${LIBRENMS_PROXY_REPO:-BadRush/librenms-proxy}"
 VERSION="${LIBRENMS_PROXY_VERSION:-latest}"
 BINARY_URL="${LIBRENMS_PROXY_BINARY_URL:-}"
-BIN_PATH="/usr/local/bin/librenms-proxy-agent"
 ENV_DIR="/etc/librenms-proxy"
 ENV_FILE="${ENV_DIR}/agent.env"
 DATA_DIR="/var/lib/librenms-proxy"
+BIN_DIR="${DATA_DIR}/bin"
+BIN_PATH="${BIN_DIR}/librenms-proxy-agent"
+BIN_SYMLINK="/usr/local/bin/librenms-proxy-agent"
 UNIT_PATH="/etc/systemd/system/librenms-proxy-agent.service"
 SERVICE_USER="librenms-proxy"
 START_SERVICE="1"
@@ -175,21 +177,25 @@ fi
 
 SERVICE_GROUP="$(id -gn "$SERVICE_USER")"
 
-mkdir -p "$ENV_DIR" "$DATA_DIR"
+mkdir -p "$ENV_DIR" "$DATA_DIR" "$BIN_DIR" /usr/local/bin
 chown "root:${SERVICE_GROUP}" "$ENV_DIR"
 chmod 0750 "$ENV_DIR"
-chown "${SERVICE_USER}:${SERVICE_GROUP}" "$DATA_DIR"
+chown "${SERVICE_USER}:${SERVICE_GROUP}" "$DATA_DIR" "$BIN_DIR"
 chmod 0750 "$DATA_DIR"
+chmod 0755 "$BIN_DIR"
 
 if [ -f "$ENV_FILE" ]; then
     chown "root:${SERVICE_GROUP}" "$ENV_FILE"
     chmod 0640 "$ENV_FILE"
 fi
 
-# 5. Atomically install binary (safe during upgrades)
+# 5. Atomically install binary into service-writable bin dir (safe for opt-in self-update
+#    under ProtectSystem=strict) and maintain /usr/local/bin symlink for CLI convenience
 chmod 0755 "$TMP_BIN"
 mv -f "$TMP_BIN" "$BIN_PATH"
-log "Installed binary to ${BIN_PATH}"
+chown "${SERVICE_USER}:${SERVICE_GROUP}" "$BIN_PATH"
+ln -sfn "$BIN_PATH" "$BIN_SYMLINK"
+log "Installed binary to ${BIN_PATH} (symlinked at ${BIN_SYMLINK})"
 
 # 6. Install hardened systemd unit if systemd directory exists
 if [ -d /etc/systemd/system ]; then
@@ -208,12 +214,12 @@ Environment=LIBRENMS_PROXY_RETENTION_DAYS=14
 Environment=LIBRENMS_PROXY_MAX_DISK_MB=1024
 Environment=LIBRENMS_PROXY_WORKERS=0
 EnvironmentFile=/etc/librenms-proxy/agent.env
-ExecStart=/usr/local/bin/librenms-proxy-agent \\
+ExecStart=${BIN_PATH} \\
     --db /var/lib/librenms-proxy/buffer.db \\
     --retention-days \${LIBRENMS_PROXY_RETENTION_DAYS} \\
     --max-disk-mb \${LIBRENMS_PROXY_MAX_DISK_MB} \\
     --workers \${LIBRENMS_PROXY_WORKERS}
-Restart=on-failure
+Restart=always
 RestartSec=5s
 TimeoutStopSec=20s
 

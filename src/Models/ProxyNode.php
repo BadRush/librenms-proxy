@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace BadRush\Proxy\Models;
 
+use Illuminate\Database\Eloquent\Collection;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\HasMany;
 use Illuminate\Support\Carbon;
@@ -35,6 +36,7 @@ use Illuminate\Support\Carbon;
  * @property string|null $agent_version
  * @property Carbon|null $last_heartbeat_at
  * @property Carbon|null $offline_since
+ * @property-read Collection<int, ProxyDeviceMap> $deviceMaps
  */
 class ProxyNode extends Model
 {

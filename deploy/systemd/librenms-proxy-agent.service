@@ -9,11 +9,11 @@ Type=simple
 User=librenms-proxy
 Group=librenms-proxy
 EnvironmentFile=/etc/librenms-proxy/agent.env
-ExecStart=/usr/local/bin/librenms-proxy-agent \
+ExecStart=/var/lib/librenms-proxy/bin/librenms-proxy-agent \
     --db /var/lib/librenms-proxy/buffer.db \
     --retention-days ${LIBRENMS_PROXY_RETENTION_DAYS} \
     --max-disk-mb ${LIBRENMS_PROXY_MAX_DISK_MB}
-Restart=on-failure
+Restart=always
 RestartSec=5s
 TimeoutStopSec=20s
 
