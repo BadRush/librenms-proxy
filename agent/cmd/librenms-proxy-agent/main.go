@@ -14,11 +14,13 @@ import (
 	"github.com/BadRush/librenms-proxy/agent/internal/metrics"
 	"github.com/BadRush/librenms-proxy/agent/internal/poller"
 	"github.com/BadRush/librenms-proxy/agent/internal/relay"
+	"github.com/BadRush/librenms-proxy/agent/internal/scanner"
 	"github.com/BadRush/librenms-proxy/agent/internal/storage"
 	proxysync "github.com/BadRush/librenms-proxy/agent/internal/sync"
+	"github.com/BadRush/librenms-proxy/agent/internal/updater"
 )
 
-const agentVersion = "0.6.0"
+const agentVersion = "0.7.0"
 
 func main() {
 	showVersion := flag.Bool("version", false, "Print agent version and exit")
@@ -34,6 +36,7 @@ func main() {
 	caCert := flag.String("ca-cert", envOrDefault("LIBRENMS_PROXY_CA_CERT", ""), "Optional path to custom/private CA PEM certificate for Central HTTPS")
 	clientCert := flag.String("client-cert", envOrDefault("LIBRENMS_PROXY_CLIENT_CERT", ""), "Optional path to mTLS client certificate PEM")
 	clientKey := flag.String("client-key", envOrDefault("LIBRENMS_PROXY_CLIENT_KEY", ""), "Optional path to mTLS client private key PEM")
+	autoUpdate := flag.Bool("auto-update", envOrDefault("LIBRENMS_PROXY_AUTO_UPDATE", "false") == "true", "Opt-in remote self-update when Central announces target_agent_version (verifies SHA256SUMS + atomic swap)")
 	flag.Parse()
 
 	if *showVersion {
@@ -68,6 +71,15 @@ func main() {
 	}
 	collector := poller.NewEdgeCollectorWithWorkers(3*time.Second, *workers)
 	discoveryExec := relay.NewExecutor(8 * time.Second)
+	subnetScanner := scanner.NewScanner()
+	execPath, _ := os.Executable()
+	updateCfg := updater.Config{
+		Enabled:        *autoUpdate,
+		CentralBaseURL: *centralURL,
+		BinaryPath:     execPath,
+		CurrentVersion: agentVersion,
+		HTTPClient:     client.HTTP,
+	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
@@ -132,6 +144,17 @@ func main() {
 				manifest = m
 			}
 		}
+
+		// Also execute at most 1 outbound RFC1918 subnet scan when idle & queue empty
+		if scanJob, sErr := client.PollSubnetScan(ctx); sErr == nil && scanJob != nil {
+			log.Printf("executing RFC1918 subnet scan #%d (%s)", scanJob.ScanID, scanJob.CIDR)
+			scanRes := subnetScanner.Execute(ctx, *scanJob)
+			if cnt, subErr := client.SubmitSubnetScanResult(ctx, scanRes); subErr != nil {
+				log.Printf("failed to submit subnet scan #%d: %v", scanJob.ScanID, subErr)
+			} else {
+				log.Printf("completed subnet scan #%d (%s): %d candidate(s) reported", scanJob.ScanID, scanRes.Status, cnt)
+			}
+		}
 	}
 
 	// Run one discovery check on startup if online & queue empty
@@ -155,6 +178,15 @@ func main() {
 			}
 			if hb.ClockStatus != "ok" {
 				log.Printf("WARNING: time drift=%ds (%s) — check NTP/chronyd", hb.ClockSkewSec, hb.ClockStatus)
+			}
+			if *autoUpdate && hb.TargetAgentVersion != "" && updater.NeedsUpdate(agentVersion, hb.TargetAgentVersion) {
+				log.Printf("opt-in auto-update triggered: v%s -> %s", agentVersion, hb.TargetAgentVersion)
+				if swapped, uErr := updater.ApplyUpdate(ctx, updateCfg, hb.TargetAgentVersion, hb.TargetAgentSHA256); uErr != nil {
+					log.Printf("auto-update aborted (active binary preserved): %v", uErr)
+				} else if swapped {
+					log.Printf("auto-update staged & swapped cleanly; exiting so systemd restarts into %s", hb.TargetAgentVersion)
+					return
+				}
 			}
 			if manifest == nil || hb.ManifestVersion > manifest.ManifestVersion {
 				if m, _, mErr := client.RefreshManifest(ctx); mErr == nil && m != nil {

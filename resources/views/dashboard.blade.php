@@ -326,6 +326,8 @@ LIBRENMS_PROXY_TOKEN={{ $rot['bearer_token'] }}</pre>
             <div class="panel-heading clearfix">
                 <strong>Monitored Devices</strong>
                 <div class="pull-right">
+                    <button type="button" class="btn btn-default btn-xs" data-toggle="modal" data-target="#modal-import-csv">Import CSV</button>
+                    <button type="button" class="btn btn-default btn-xs" data-toggle="modal" data-target="#modal-subnet-scan">Subnet Scan</button>
                     <button type="button" class="btn btn-default btn-xs" data-toggle="modal" data-target="#modal-shared-ip">+ Shared IP Device</button>
                     <a href="{{ url('addhost') }}" class="btn btn-primary btn-xs">+ Add Device</a>
                 </div>
@@ -422,6 +424,41 @@ LIBRENMS_PROXY_TOKEN={{ $rot['bearer_token'] }}</pre>
                 </table>
             </div>
         </div>
+
+        @if ($recentScans->isNotEmpty())
+            <div class="panel panel-default" style="margin-top: 15px;">
+                <div class="panel-heading"><strong>Recent Outbound Subnet Scans (RFC1918)</strong></div>
+                <div class="panel-body">
+                    @foreach ($recentScans as $scan)
+                        <div style="margin-bottom: 12px; padding-bottom: 12px; border-bottom: 1px solid #eee;">
+                            <strong>#{{ $scan->id }} &bull; {{ $scan->proxyNode?->site_code ?? '-' }} &bull; <code>{{ $scan->cidr }}</code></strong>
+                            <span class="label {{ $scan->status === 'completed' ? 'label-success' : ($scan->status === 'failed' ? 'label-danger' : 'label-info') }}">{{ ucfirst($scan->status) }}</span>
+                            <span class="text-muted">({{ $scan->candidate_count }} candidates)</span>
+                            @if ($scan->status === 'completed' && ! empty($scan->results_json))
+                                <form method="post" action="{{ route('librenms-proxy.scans.enroll', $scan) }}" style="margin-top: 8px;">
+                                    @csrf
+                                    <table class="table table-condensed table-bordered" style="margin-bottom: 8px;">
+                                        <thead><tr><th style="width:30px;"></th><th>IP</th><th>sysName</th><th>Detected OS</th><th>sysDescr</th></tr></thead>
+                                        <tbody>
+                                            @foreach ($scan->results_json as $cand)
+                                                <tr>
+                                                    <td><input type="checkbox" name="selected_ips[]" value="{{ $cand['ip'] ?? '' }}" checked></td>
+                                                    <td><code>{{ $cand['ip'] ?? '-' }}</code></td>
+                                                    <td>{{ $cand['sys_name'] ?? '-' }}</td>
+                                                    <td><code>{{ ($cand['os'] ?? '') !== '' ? $cand['os'] : 'generic' }}</code></td>
+                                                    <td class="text-muted">{{ \Illuminate\Support\Str::limit((string) ($cand['sys_descr'] ?? ''), 80) }}</td>
+                                                </tr>
+                                            @endforeach
+                                        </tbody>
+                                    </table>
+                                    <button type="submit" class="btn btn-primary btn-xs">Enroll Selected Candidates</button>
+                                </form>
+                            @endif
+                        </div>
+                    @endforeach
+                </div>
+            </div>
+        @endif
     @endif
 
     {{-- TAB 4: EVENTS & SYNC --}}
@@ -683,6 +720,88 @@ LIBRENMS_PROXY_TOKEN={{ $rot['bearer_token'] }}</pre>
                 <div class="modal-footer">
                     <button type="button" class="btn btn-default" data-dismiss="modal">Cancel</button>
                     <button type="submit" class="btn btn-primary">Save</button>
+                </div>
+            </form>
+        </div>
+    </div>
+
+    {{-- MODAL: IMPORT CSV --}}
+    <div class="modal fade" id="modal-import-csv" tabindex="-1" role="dialog">
+        <div class="modal-dialog" role="document">
+            <form method="post" action="{{ route('librenms-proxy.devices.import-csv') }}" class="modal-content">
+                @csrf
+                <div class="modal-header">
+                    <button type="button" class="close" data-dismiss="modal">&times;</button>
+                    <h4 class="modal-title">Bulk Import Devices (CSV)</h4>
+                </div>
+                <div class="modal-body">
+                    <div class="form-group">
+                        <label>Proxy</label>
+                        <select name="proxy_node_id" class="form-control" required>
+                            @foreach ($nodes as $node)
+                                <option value="{{ $node->id }}">{{ $node->name }} ({{ $node->site_code }})</option>
+                            @endforeach
+                        </select>
+                    </div>
+                    <div class="form-group">
+                        <label>CSV Rows (<code>logical_hostname,target_ip,snmp_version,snmp_port,community_or_v3_user,...</code>)</label>
+                        <textarea name="csv_content" class="form-control" rows="6" required placeholder="br-sby-rtr01,192.168.10.1,v2c,161,public&#10;br-sby-sw01,192.168.10.2,v2c,161,public"></textarea>
+                    </div>
+                    <div class="checkbox">
+                        <label><input type="checkbox" name="dry_run" value="1"> Dry-run preview only (do not save)</label>
+                    </div>
+                </div>
+                <div class="modal-footer">
+                    <button type="button" class="btn btn-default" data-dismiss="modal">Cancel</button>
+                    <button type="submit" class="btn btn-primary">Import</button>
+                </div>
+            </form>
+        </div>
+    </div>
+
+    {{-- MODAL: OUTBOUND SUBNET SCAN (RFC1918 MAX /24) --}}
+    <div class="modal fade" id="modal-subnet-scan" tabindex="-1" role="dialog">
+        <div class="modal-dialog" role="document">
+            <form method="post" action="{{ route('librenms-proxy.scans.store') }}" class="modal-content">
+                @csrf
+                <div class="modal-header">
+                    <button type="button" class="close" data-dismiss="modal">&times;</button>
+                    <h4 class="modal-title">Outbound Subnet Scan (RFC1918, max /24)</h4>
+                </div>
+                <div class="modal-body">
+                    <div class="row">
+                        <div class="col-sm-6 form-group">
+                            <label>Proxy</label>
+                            <select name="proxy_node_id" class="form-control" required>
+                                @foreach ($nodes as $node)
+                                    <option value="{{ $node->id }}">{{ $node->name }} ({{ $node->site_code }})</option>
+                                @endforeach
+                            </select>
+                        </div>
+                        <div class="col-sm-6 form-group">
+                            <label>RFC1918 CIDR (e.g. 192.168.10.0/24)</label>
+                            <input type="text" name="cidr" class="form-control" required placeholder="192.168.10.0/24">
+                        </div>
+                        <div class="col-sm-4 form-group">
+                            <label>SNMP Version</label>
+                            <select name="snmp_version" class="form-control">
+                                <option value="v2c">SNMPv2c</option>
+                                <option value="v3">SNMPv3</option>
+                            </select>
+                        </div>
+                        <div class="col-sm-4 form-group">
+                            <label>SNMP Community</label>
+                            <input type="text" name="community" class="form-control" placeholder="public">
+                        </div>
+                        <div class="col-sm-4 form-group">
+                            <label>SNMP Port</label>
+                            <input type="number" name="snmp_port" class="form-control" value="161" min="1" max="65535">
+                        </div>
+                    </div>
+                </div>
+                <div class="modal-footer">
+                    <button type="button" class="btn btn-default" data-dismiss="modal">Cancel</button>
+                    <button type="submit" class="btn btn-primary">Queue Scan</button>
                 </div>
             </form>
         </div>

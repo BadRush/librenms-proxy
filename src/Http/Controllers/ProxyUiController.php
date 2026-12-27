@@ -8,6 +8,8 @@ use BadRush\Proxy\Models\ProxyDeviceMap;
 use BadRush\Proxy\Models\ProxyIngestBatch;
 use BadRush\Proxy\Models\ProxyNode;
 use BadRush\Proxy\Models\ProxyOfflineEvent;
+use BadRush\Proxy\Models\ProxySubnetScan;
+use BadRush\Proxy\Services\BulkDeviceOnboardingService;
 use BadRush\Proxy\Services\NativeSnmpCredentialResolver;
 use BadRush\Proxy\Services\PollerGroupSyncService;
 use BadRush\Proxy\Services\RecommendedAlertRuleService;
@@ -19,6 +21,7 @@ use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Schema;
 use Illuminate\Support\Str;
+use InvalidArgumentException;
 
 final class ProxyUiController
 {
@@ -27,6 +30,7 @@ final class ProxyUiController
         private readonly ReverseSnmpRelayService $discoveryRelay,
         private readonly NativeSnmpCredentialResolver $credentialResolver,
         private readonly RecommendedAlertRuleService $alertRuleService,
+        private readonly BulkDeviceOnboardingService $bulkOnboarding,
     ) {}
 
     public function index(Request $request): View
@@ -67,6 +71,14 @@ final class ProxyUiController
             ->orderByDesc('received_at')
             ->limit(25)
             ->get();
+
+        $recentScans = Schema::hasTable('proxy_subnet_scans')
+            ? ProxySubnetScan::query()
+                ->with('proxyNode')
+                ->orderByDesc('id')
+                ->limit(10)
+                ->get()
+            : collect();
 
         $offlineNodes = $nodes->filter(static fn (ProxyNode $n): bool => $n->status === 'offline')->values();
         $driftThreshold = (int) config('librenms-proxy.clock_skew_warn_seconds', 5);
@@ -113,6 +125,7 @@ final class ProxyUiController
             'outdatedProxiesCount' => $outdatedProxiesCount,
             'recommendedAlertRules' => $this->alertRuleService->inspectStatus(),
             'alertRulesTableAvailable' => $this->alertRuleService->isNativeAlertRulesAvailable(),
+            'recentScans' => $recentScans,
         ]);
     }
 
@@ -389,6 +402,108 @@ final class ProxyUiController
                 'Recommended alert rules synced: %d created, %d already installed.',
                 $res['created'],
                 $res['existing'],
+            ));
+    }
+
+    public function importDevicesCsv(Request $request): RedirectResponse
+    {
+        $validated = $request->validate([
+            'proxy_node_id' => ['required', 'integer', 'exists:proxy_nodes,id'],
+            'csv_content' => ['required', 'string', 'max:262144'],
+            'dry_run' => ['nullable', 'boolean'],
+        ]);
+
+        /** @var ProxyNode $node */
+        $node = ProxyNode::query()->findOrFail((int) $validated['proxy_node_id']);
+        $dryRun = (bool) ($validated['dry_run'] ?? false);
+        $res = $this->bulkOnboarding->importCsv($node, $validated['csv_content'], $dryRun);
+
+        $prefix = $dryRun ? '[Dry-Run] ' : '';
+        $msg = sprintf(
+            '%sCSV import on %s: %d %s, %d skipped, %d error(s).',
+            $prefix,
+            $node->site_code,
+            $dryRun ? count($res['preview']) : $res['created'],
+            $dryRun ? 'valid row(s)' : 'created',
+            $res['skipped'],
+            count($res['errors']),
+        );
+
+        return redirect()
+            ->route('librenms-proxy.dashboard', ['tab' => 'devices'])
+            ->with('proxy_notice', $msg)
+            ->with('csv_import_result', $res);
+    }
+
+    public function storeSubnetScan(Request $request): RedirectResponse
+    {
+        $validated = $request->validate([
+            'proxy_node_id' => ['required', 'integer', 'exists:proxy_nodes,id'],
+            'cidr' => ['required', 'string', 'max:32'],
+            'snmp_version' => ['required', 'in:v2c,v3'],
+            'snmp_port' => ['nullable', 'integer', 'min:1', 'max:65535'],
+            'community' => ['nullable', 'string', 'max:128'],
+            'v3_username' => ['nullable', 'string', 'max:128'],
+            'v3_auth_proto' => ['nullable', 'in:MD5,SHA,SHA256'],
+            'v3_auth_pass' => ['nullable', 'string', 'max:128'],
+            'v3_priv_proto' => ['nullable', 'in:DES,AES,AES128,AES256'],
+            'v3_priv_pass' => ['nullable', 'string', 'max:128'],
+        ]);
+
+        /** @var ProxyNode $node */
+        $node = ProxyNode::query()->findOrFail((int) $validated['proxy_node_id']);
+        $credentials = $validated['snmp_version'] === 'v3'
+            ? array_filter([
+                'username' => (string) ($validated['v3_username'] ?? ''),
+                'auth_proto' => (string) ($validated['v3_auth_proto'] ?? 'SHA256'),
+                'auth_pass' => (string) ($validated['v3_auth_pass'] ?? ''),
+                'priv_proto' => (string) ($validated['v3_priv_proto'] ?? 'AES'),
+                'priv_pass' => (string) ($validated['v3_priv_pass'] ?? ''),
+            ], static fn (string $v): bool => $v !== '')
+            : array_filter([
+                'community' => (string) ($validated['community'] ?? ''),
+            ], static fn (string $v): bool => $v !== '');
+
+        try {
+            $scan = $this->bulkOnboarding->queueSubnetScan(
+                $node,
+                $validated['cidr'],
+                $validated['snmp_version'],
+                (int) ($validated['snmp_port'] ?? 161),
+                $credentials,
+            );
+        } catch (InvalidArgumentException $e) {
+            return redirect()
+                ->route('librenms-proxy.dashboard', ['tab' => 'devices'])
+                ->withErrors(['cidr' => $e->getMessage()])
+                ->withInput();
+        }
+
+        return redirect()
+            ->route('librenms-proxy.dashboard', ['tab' => 'devices'])
+            ->with('proxy_notice', sprintf('Queued RFC1918 subnet scan #%d (%s) on %s.', $scan->id, $scan->cidr, $node->site_code));
+    }
+
+    public function enrollScanCandidates(Request $request, ProxySubnetScan $subnetScan): RedirectResponse
+    {
+        $validated = $request->validate([
+            'selected_ips' => ['required', 'array', 'min:1'],
+            'selected_ips.*' => ['required', 'ip'],
+        ]);
+
+        /** @var ProxyNode $node */
+        $node = ProxyNode::query()->findOrFail($subnetScan->proxy_node_id);
+        /** @var list<string> $ips */
+        $ips = array_values(array_map('strval', $validated['selected_ips']));
+        $res = $this->bulkOnboarding->enrollCandidates($node, $subnetScan, $ips);
+
+        return redirect()
+            ->route('librenms-proxy.dashboard', ['tab' => 'devices'])
+            ->with('proxy_notice', sprintf(
+                'Enrolled %d device(s) from scan #%d (%d skipped) and queued discovery.',
+                $res['created'],
+                $subnetScan->id,
+                $res['skipped'],
             ));
     }
 }

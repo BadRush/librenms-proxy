@@ -22,8 +22,12 @@ Route::prefix('plugins/librenms-proxy')
         Route::delete('/nodes/{proxyNode}', [ProxyUiController::class, 'destroy'])->name('librenms-proxy.nodes.destroy');
 
         Route::post('/devices', [ProxyUiController::class, 'storeSharedIpDevice'])->name('librenms-proxy.devices.store');
+        Route::post('/devices/import-csv', [ProxyUiController::class, 'importDevicesCsv'])->name('librenms-proxy.devices.import-csv');
         Route::post('/devices/{deviceMap}/discover', [ProxyUiController::class, 'discoverDevice'])->name('librenms-proxy.devices.discover');
         Route::delete('/devices/{deviceMap}', [ProxyUiController::class, 'destroyDevice'])->name('librenms-proxy.devices.destroy');
+
+        Route::post('/scans', [ProxyUiController::class, 'storeSubnetScan'])->name('librenms-proxy.scans.store');
+        Route::post('/scans/{subnetScan}/enroll', [ProxyUiController::class, 'enrollScanCandidates'])->name('librenms-proxy.scans.enroll');
 
         Route::post('/alert-rules/install', [ProxyUiController::class, 'installRecommendedAlertRules'])->name('librenms-proxy.alert-rules.install');
     });

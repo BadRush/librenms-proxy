@@ -19,6 +19,7 @@ import (
 	"github.com/BadRush/librenms-proxy/agent/internal/crypto"
 	"github.com/BadRush/librenms-proxy/agent/internal/poller"
 	"github.com/BadRush/librenms-proxy/agent/internal/relay"
+	"github.com/BadRush/librenms-proxy/agent/internal/scanner"
 	"github.com/BadRush/librenms-proxy/agent/internal/storage"
 )
 
@@ -60,15 +61,29 @@ type DiscoverySubmitResponse struct {
 }
 
 type HeartbeatResponse struct {
-	Status          string `json:"status"`
-	ServerEpoch     int64  `json:"server_epoch"`
-	ClockSkewSec    int    `json:"clock_skew_sec"`
-	ClockStatus     string `json:"clock_status"`
-	Recovered       bool   `json:"recovered"`
-	ChainGeneration uint64 `json:"chain_generation"`
-	ManifestVersion int    `json:"manifest_version"`
-	LastAckedSeq    uint64 `json:"last_acked_seq"`
-	LastChainHash   string `json:"last_chain_hash"`
+	Status             string `json:"status"`
+	ServerEpoch        int64  `json:"server_epoch"`
+	ClockSkewSec       int    `json:"clock_skew_sec"`
+	ClockStatus        string `json:"clock_status"`
+	Recovered          bool   `json:"recovered"`
+	ChainGeneration    uint64 `json:"chain_generation"`
+	ManifestVersion    int    `json:"manifest_version"`
+	LastAckedSeq       uint64 `json:"last_acked_seq"`
+	LastChainHash      string `json:"last_chain_hash"`
+	TargetAgentVersion string `json:"target_agent_version,omitempty"`
+	TargetAgentSHA256  string `json:"target_agent_sha256,omitempty"`
+}
+
+type SubnetScanPollResponse struct {
+	Status string           `json:"status"`
+	Scan   *scanner.ScanJob `json:"scan,omitempty"`
+}
+
+type SubnetScanSubmitResponse struct {
+	Status         string `json:"status"`
+	ScanID         int64  `json:"scan_id"`
+	CandidateCount int    `json:"candidate_count"`
+	Error          string `json:"error,omitempty"`
 }
 
 type IngestResponse struct {
@@ -506,6 +521,66 @@ func (c *Client) SubmitDiscoveryResult(ctx context.Context, res relay.DiscoveryR
 		return 0, fmt.Errorf("discovery result HTTP %d (%s)", resp.StatusCode, sr.Error)
 	}
 	return sr.ManifestVersion, nil
+}
+
+// PollSubnetScan checks Central for an outbound RFC1918 subnet scan job assigned to this proxy.
+func (c *Client) PollSubnetScan(ctx context.Context) (*scanner.ScanJob, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.BaseURL+"/api/proxy/v1/scans/poll", bytes.NewReader([]byte("{}")))
+	if err != nil {
+		return nil, err
+	}
+	c.setCommonHeaders(req)
+
+	resp, err := c.HTTP.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode == http.StatusNoContent {
+		return nil, nil
+	}
+	if resp.StatusCode != http.StatusOK {
+		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
+		return nil, fmt.Errorf("subnet scan poll HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(raw)))
+	}
+
+	var pr SubnetScanPollResponse
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&pr); err != nil {
+		return nil, err
+	}
+	return pr.Scan, nil
+}
+
+// SubmitSubnetScanResult signs and posts RFC1918 scan candidates back to Central.
+func (c *Client) SubmitSubnetScanResult(ctx context.Context, res scanner.ScanResult) (int, error) {
+	rawBody, err := json.Marshal(res)
+	if err != nil {
+		return 0, err
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.BaseURL+"/api/proxy/v1/scans/result", bytes.NewReader(rawBody))
+	if err != nil {
+		return 0, err
+	}
+	c.setCommonHeaders(req)
+
+	bodyHash := crypto.ComputePayloadHash(rawBody)
+	req.Header.Set("X-Proxy-Signature", crypto.SignChainHash(c.SigningSecret, bodyHash))
+
+	resp, err := c.HTTP.Do(req)
+	if err != nil {
+		return 0, err
+	}
+	defer resp.Body.Close()
+
+	var sr SubnetScanSubmitResponse
+	_ = json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&sr)
+
+	if resp.StatusCode != http.StatusOK {
+		return 0, fmt.Errorf("subnet scan result HTTP %d (%s)", resp.StatusCode, sr.Error)
+	}
+	return sr.CandidateCount, nil
 }
 
 func (c *Client) setCommonHeaders(req *http.Request) {

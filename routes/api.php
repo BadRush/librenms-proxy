@@ -5,6 +5,7 @@ declare(strict_types=1);
 use BadRush\Proxy\Http\Controllers\DiscoveryRelayController;
 use BadRush\Proxy\Http\Controllers\ProxyApiController;
 use BadRush\Proxy\Http\Controllers\ProxyInstallerController;
+use BadRush\Proxy\Http\Controllers\SubnetScanRelayController;
 use BadRush\Proxy\Http\Middleware\AuthenticateProxy;
 use Illuminate\Support\Facades\Route;
 
@@ -26,4 +27,6 @@ Route::prefix('api/proxy/v1')
         Route::post('/ingest', [ProxyApiController::class, 'ingest'])->name('librenms-proxy.api.ingest');
         Route::post('/discovery/poll', [DiscoveryRelayController::class, 'poll'])->name('librenms-proxy.api.discovery.poll');
         Route::post('/discovery/result', [DiscoveryRelayController::class, 'result'])->name('librenms-proxy.api.discovery.result');
+        Route::post('/scans/poll', [SubnetScanRelayController::class, 'poll'])->name('librenms-proxy.api.scans.poll');
+        Route::post('/scans/result', [SubnetScanRelayController::class, 'result'])->name('librenms-proxy.api.scans.result');
     });

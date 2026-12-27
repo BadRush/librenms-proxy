@@ -15,6 +15,7 @@ use BadRush\Proxy\Hooks\Settings;
 use BadRush\Proxy\Observers\DevicePollingMethodProxyObserver;
 use BadRush\Proxy\Observers\DeviceProxySyncObserver;
 use BadRush\Proxy\Services\AlertSuppressionService;
+use BadRush\Proxy\Services\BulkDeviceOnboardingService;
 use BadRush\Proxy\Services\HistoryPruningService;
 use BadRush\Proxy\Services\HmacChainVerifier;
 use BadRush\Proxy\Services\LibreNmsNativeSyncService;
@@ -81,6 +82,7 @@ final class ProxyServiceProvider extends ServiceProvider
         $this->app->singleton(ProxyQueueDrainService::class);
         $this->app->singleton(HistoryPruningService::class);
         $this->app->singleton(RecommendedAlertRuleService::class);
+        $this->app->singleton(BulkDeviceOnboardingService::class);
     }
 
     public function boot(): void

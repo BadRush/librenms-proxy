@@ -171,7 +171,7 @@ flowchart LR
 
 ## Urutan Eksekusi
 
-1. **Wave A (`v0.5.0`)** — Dieksekusi langsung sekarang (#1, #2, #3) + full verification suite.
-2. **Wave B (`v0.6.0`)** — Implementasi Native YAML Discovery Compiler + Optical/BGP/LLDP setelah Wave A dirilis.
-3. **Wave C (`v0.7.0`)** — Implementasi Opt-In Self-Update + Bulk CSV/Subnet Onboarding setelah Wave B stabil.
+1. **Wave A (`v0.5.0`)** — **Selesai & Rilis Live** (`f439fc1`, GitHub Releases + GHCR + Packagist `v0.5.0`).
+2. **Wave B (`v0.6.0`)** — **Selesai & Rilis Live** (`63b2acf`, GitHub Releases + GHCR + Packagist `v0.6.0`).
+3. **Wave C (`v0.7.0`)** — **Selesai & Terverifikasi Lokal** (Opt-in Self-Update + Bulk CSV & RFC1918 Subnet Onboarding; siap commit & rilis tag `v0.7.0`).
 4. **`v1.0.0` GA** — Setelah uji pilot lapangan Wave 1–3 lulus checklist [PRODUCTION_ROLLOUT_CHECKLIST.md](./PRODUCTION_ROLLOUT_CHECKLIST.md).

@@ -81,6 +81,8 @@ final class ProxyApiController
             'manifest_version' => $node->manifest_version,
             'last_acked_seq' => $node->last_acked_seq,
             'last_chain_hash' => $node->last_chain_hash,
+            'target_agent_version' => trim((string) config('librenms-proxy.auto_update_target_version', '')),
+            'target_agent_sha256' => trim((string) config('librenms-proxy.auto_update_target_sha256', '')),
         ]);
     }
 
