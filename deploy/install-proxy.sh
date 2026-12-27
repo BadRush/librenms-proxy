@@ -88,7 +88,7 @@ http_fetch() {
     if command -v curl >/dev/null 2>&1; then
         curl -fsSL --connect-timeout 10 --max-time 120 -o "$dest" "$url"
     elif command -v wget >/dev/null 2>&1; then
-        wget -q -T 30 -O "$dest" "$url"
+        wget -q -T 120 -O "$dest" "$url"
     else
         die "Neither curl nor wget is installed."
     fi

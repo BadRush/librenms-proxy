@@ -49,27 +49,27 @@ Template konfigurasi & deployment produksi tersedia pada:
 
 ---
 
-## Instalasi Produksi di LibreNMS 26.x+ (`daily.sh` Safe)
+## Instalasi Produksi di LibreNMS 26.x+ (Packagist — `daily.sh` Safe)
 
-> **Penting:** Selalu jalankan sebagai user `librenms` di `/opt/librenms`, gunakan `./scripts/composer_wrapper.php` dan `./lnms plugin:add` (jangan pernah memakai `/usr/bin/composer` atau raw `composer require`), serta daftarkan VCS repository dengan `--global` agar tidak terhapus saat nightly `daily.sh`.
+> **Penting:** Selalu jalankan sebagai user `librenms` di `/opt/librenms` dan gunakan `./lnms plugin:add` (jangan memakai `/usr/bin/composer` atau raw `composer require`). Karena `badrush/librenms-proxy` sudah terpublikasi resmi di **Packagist**, tidak perlu konfigurasi repository VCS manual dan **100% aman dari nightly `daily.sh`**.
 
 ```bash
 sudo su - librenms
 cd /opt/librenms
 
-# 1. Daftarkan VCS repository secara GLOBAL (aman dari daily.sh git checkout)
-./scripts/composer_wrapper.php config --global repositories.librenms-proxy vcs https://github.com/BadRush/librenms-proxy
+# 1. Install langsung dari Packagist (otomatis tercatat di composer.plugins.json)
+./lnms plugin:add badrush/librenms-proxy '^0.4'
 
-# 2. Install plugin dan pin ke semver range ^1.0 di composer.plugins.json
-./lnms plugin:add badrush/librenms-proxy '^1.0'
-
-# 3. Jalankan migrasi database & bersihkan cache Laravel
+# 2. Migrasi DB, aktifkan Poller Group dropdown native, & bersihkan cache Laravel
 ./lnms migrate --force
+./lnms config:set distributed_poller true
+./lnms config:set distributed_poller_group 0
+./lnms plugin:enable librenms-proxy
 php artisan optimize:clear
 
-# 4. Pastikan validasi & auto-update LibreNMS sehat
-./lnms config:get update
+# 3. Verifikasi kesehatan plugin & LibreNMS
+php artisan librenms-proxy:health
 ./validate.php
 ```
 
-Panduan operasional lengkap, uji pilot cabut WAN 4 jam, rotasi token, dan prosedur rollback tersedia pada [docs/OPERATIONS_AND_PILOT_RUNBOOK.md](./docs/OPERATIONS_AND_PILOT_RUNBOOK.md).
+Panduan operasional lengkap, rollout checklist Wave 1–3, uji pilot cabut WAN, rotasi key, dan prosedur rollback tersedia pada [docs/OPERATIONS_AND_PILOT_RUNBOOK.md](./docs/OPERATIONS_AND_PILOT_RUNBOOK.md), [docs/SECURITY_AND_LOADTEST_REPORT.md](./docs/SECURITY_AND_LOADTEST_REPORT.md), dan [docs/PRODUCTION_ROLLOUT_CHECKLIST.md](./docs/PRODUCTION_ROLLOUT_CHECKLIST.md).

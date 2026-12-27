@@ -16,25 +16,26 @@ Panduan operasional standar untuk instalasi Central Plugin pada **LibreNMS 26.x+
 sudo su - librenms
 cd /opt/librenms
 
-# 1. Daftarkan VCS repository secara GLOBAL (~/.config/composer/config.json)
-./scripts/composer_wrapper.php config --global repositories.librenms-proxy vcs https://github.com/BadRush/librenms-proxy
+# 1. Pasang langsung dari Packagist (otomatis aman dari daily.sh, tercatat di composer.plugins.json)
+./lnms plugin:add badrush/librenms-proxy '^0.4'
 
-# 2. Pasang plugin dan pin ke semver range ^1.0 di composer.plugins.json
-./lnms plugin:add badrush/librenms-proxy '^1.0'
+# 2. Tambahkan konfigurasi env opsional (lihat .env.example) ke /opt/librenms/.env
+#    LIBRENMS_PROXY_INGEST_MODE=queue   # rekomendasi multi-branch besar (dengan Redis worker)
+#    LIBRENMS_PROXY_TOPBAR_MENU=true    # tampilkan menu Proxies di Topbar sebelah Alerts
 
-# 3. Tambahkan konfigurasi env (lihat .env.example) ke /opt/librenms/.env
-#    LIBRENMS_PROXY_POLLER_GROUP=99
-#    LIBRENMS_PROXY_RRD_DIR=/opt/librenms/rrd
-#    LIBRENMS_PROXY_RRDCACHED=unix:/run/rrdcached.sock   # atau rrdcached:42217
-
-# 4. Jalankan migrasi & bersihkan cache Laravel
+# 3. Jalankan migrasi, aktifkan Poller Group native, & bersihkan cache Laravel
 ./lnms migrate --force
+./lnms config:set distributed_poller true
+./lnms config:set distributed_poller_group 0
+./lnms plugin:enable librenms-proxy
 php artisan optimize:clear
 
-# 5. Verifikasi auto-update & kesehatan LibreNMS
-./lnms config:get update
+# 4. Verifikasi kesehatan plugin & LibreNMS
+php artisan librenms-proxy:health
 ./validate.php
 ```
+
+*(Alternatif offline/staging VCS: `./scripts/composer_wrapper.php config --global repositories.librenms-proxy vcs https://github.com/BadRush/librenms-proxy`.)*
 
 ### Isolasi `poller_group` Khusus Proxy (Wajib)
 1. Buka LibreNMS UI → **Settings → Poller → Poller Groups**, buat grup bernama **`Edge Proxy Managed`** (catat ID-nya, cocokkan dengan `LIBRENMS_PROXY_POLLER_GROUP`, default `99`).
@@ -96,10 +97,12 @@ Sebelum masuk produksi penuh, jalankan checklist pilot ini pada **1 Branch Besar
 4. Begitu agent berhasil check-in pertama kali dengan key baru, Central **otomatis mencabut key lama** dan mencatat audit event `token_rotation_completed`.
 
 ### 4.2 Health Check Central & Observability Agent (Prometheus)
-- **Central Diagnostics CLI:**
+- **Central Diagnostics & Maintenance CLI:**
   ```bash
   sudo -u librenms php /opt/librenms/artisan librenms-proxy:health
   sudo -u librenms php /opt/librenms/artisan librenms-proxy:health --json
+  sudo -u librenms php /opt/librenms/artisan librenms-proxy:drain-queue --sync
+  sudo -u librenms php /opt/librenms/artisan librenms-proxy:prune-history --dry-run
   ```
 - **Agent Local Metrics & Health (Opsional):** Tambahkan `LIBRENMS_PROXY_METRICS_ADDR=127.0.0.1:9199` pada `agent.env` (atau `--metrics-addr 127.0.0.1:9199`) untuk mengaktifkan `GET /healthz` (JSON) dan `GET /metrics` (Prometheus exposition format: `librenms_proxy_queued_batches`, `librenms_proxy_quarantined_batches`, `librenms_proxy_sqlite_bytes`, `librenms_proxy_synced_cycles_total`, `librenms_proxy_rate_limited_total`, `librenms_proxy_wan_errors_total`).
 
