@@ -89,4 +89,5 @@ return [
     */
     'agent_binary_dir' => env('LIBRENMS_PROXY_AGENT_BINARY_DIR'),
     'agent_docker_image' => env('LIBRENMS_PROXY_AGENT_IMAGE', 'ghcr.io/badrush/librenms-proxy-agent:latest'),
+    'recommended_agent_version' => env('LIBRENMS_PROXY_RECOMMENDED_AGENT_VERSION', '0.5.0'),
 ];

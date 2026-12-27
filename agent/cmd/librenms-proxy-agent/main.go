@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"flag"
+	"fmt"
 	"log"
 	"os"
 	"os/signal"
@@ -17,9 +18,10 @@ import (
 	proxysync "github.com/BadRush/librenms-proxy/agent/internal/sync"
 )
 
-const agentVersion = "0.4.1"
+const agentVersion = "0.5.0"
 
 func main() {
+	showVersion := flag.Bool("version", false, "Print agent version and exit")
 	centralURL := flag.String("central-url", envOrDefault("LIBRENMS_PROXY_CENTRAL_URL", "https://librenms.local"), "Central LibreNMS HTTPS URL")
 	proxyUUID := flag.String("proxy-uuid", envOrDefault("LIBRENMS_PROXY_UUID", ""), "Proxy UUID")
 	bearerToken := flag.String("token", envOrDefault("LIBRENMS_PROXY_TOKEN", ""), "Proxy Bearer Token")
@@ -29,7 +31,15 @@ func main() {
 	maxDiskMB := flag.Int("max-disk-mb", 2048, "Maximum local buffer disk usage in MB")
 	workers := flag.Int("workers", 0, "Concurrent poll workers (0 = auto: 8 micro / 32 full)")
 	metricsAddr := flag.String("metrics-addr", envOrDefault("LIBRENMS_PROXY_METRICS_ADDR", ""), "Optional local HTTP bind for /metrics & /healthz (e.g. 127.0.0.1:9199)")
+	caCert := flag.String("ca-cert", envOrDefault("LIBRENMS_PROXY_CA_CERT", ""), "Optional path to custom/private CA PEM certificate for Central HTTPS")
+	clientCert := flag.String("client-cert", envOrDefault("LIBRENMS_PROXY_CLIENT_CERT", ""), "Optional path to mTLS client certificate PEM")
+	clientKey := flag.String("client-key", envOrDefault("LIBRENMS_PROXY_CLIENT_KEY", ""), "Optional path to mTLS client private key PEM")
 	flag.Parse()
+
+	if *showVersion {
+		fmt.Printf("librenms-proxy-agent v%s\n", agentVersion)
+		return
+	}
 
 	if *proxyUUID == "" || *bearerToken == "" || *signingSecret == "" {
 		log.Fatal("missing required credentials: --proxy-uuid, --token, and --signing-secret are mandatory")
@@ -42,7 +52,14 @@ func main() {
 	defer q.Close()
 
 	stats := metrics.NewStats()
-	client := proxysync.NewClient(*centralURL, *proxyUUID, *bearerToken, agentVersion, q)
+	client, err := proxysync.NewClientWithTLS(*centralURL, *proxyUUID, *bearerToken, agentVersion, q, proxysync.TLSOptions{
+		CACertPath:     *caCert,
+		ClientCertPath: *clientCert,
+		ClientKeyPath:  *clientKey,
+	})
+	if err != nil {
+		log.Fatalf("failed to initialize TLS client: %v", err)
+	}
 	client.SigningSecret = *signingSecret
 	client.OnRateLimited = func() { stats.RateLimited.Add(1) }
 	client.OnQuarantined = func(seq uint64, reason string) {

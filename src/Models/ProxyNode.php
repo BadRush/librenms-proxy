@@ -160,4 +160,22 @@ class ProxyNode extends Model
 
         return 'invalid';
     }
+
+    public function isAgentOutdated(?string $recommendedVersion = null): bool
+    {
+        $current = trim((string) ($this->agent_version ?? ''));
+        if ($current === '') {
+            return false;
+        }
+
+        $target = trim((string) ($recommendedVersion ?? config('librenms-proxy.recommended_agent_version', '0.5.0')));
+        if ($target === '') {
+            return false;
+        }
+
+        $normalizedCurrent = ltrim($current, 'vV');
+        $normalizedTarget = ltrim($target, 'vV');
+
+        return version_compare($normalizedCurrent, $normalizedTarget, '<');
+    }
 }

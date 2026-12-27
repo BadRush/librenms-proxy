@@ -9,6 +9,7 @@ use BadRush\Proxy\Models\ProxyDiscoveryJob;
 use BadRush\Proxy\Models\ProxyIngestBatch;
 use BadRush\Proxy\Models\ProxyNode;
 use Illuminate\Console\Command;
+use Illuminate\Database\Eloquent\Collection;
 use Illuminate\Support\Facades\Schema;
 use Symfony\Component\Process\Process;
 
@@ -58,6 +59,18 @@ final class ProxyHealthCheckCommand extends Command
         $failedIngestBatches = $tablesOk
             ? ProxyIngestBatch::query()->where('status', ProxyIngestBatch::STATUS_FAILED)->count()
             : 0;
+        $recommendedAgentVersion = (string) config('librenms-proxy.recommended_agent_version', '0.5.0');
+        $outdatedProxies = 0;
+        if ($tablesOk) {
+            /** @var Collection<int, ProxyNode> $versionedNodes */
+            $versionedNodes = ProxyNode::query()
+                ->whereNotNull('agent_version')
+                ->where('agent_version', '!=', '')
+                ->get(['id', 'agent_version']);
+            $outdatedProxies = $versionedNodes
+                ->filter(static fn (ProxyNode $n): bool => $n->isAgentOutdated($recommendedAgentVersion))
+                ->count();
+        }
 
         $healthy = $tablesOk && $rrdWritable && $rrdAvailable && $proxiesOffline === 0 && $failedIngestBatches === 0;
 
@@ -70,9 +83,11 @@ final class ProxyHealthCheckCommand extends Command
             'ingest_mode' => (string) config('librenms-proxy.ingest_mode', 'sync'),
             'max_ingest_bytes' => (int) config('librenms-proxy.max_ingest_bytes', 8 * 1024 * 1024),
             'api_rate_limit_per_minute' => (int) config('librenms-proxy.api_rate_limit_per_minute', 120),
+            'recommended_agent_version' => $recommendedAgentVersion,
             'proxies_total' => $proxiesTotal,
             'proxies_online' => $proxiesOnline,
             'proxies_offline' => $proxiesOffline,
+            'outdated_proxies' => $outdatedProxies,
             'devices_enabled' => $devicesTotal,
             'pending_cycles' => $pendingCycles,
             'drifting_proxies' => $driftingProxies,
@@ -96,6 +111,7 @@ final class ProxyHealthCheckCommand extends Command
                 ['rrdtool Binary', $rrdAvailable ? 'OK' : 'MISSING'],
                 ['Ingest Mode', $report['ingest_mode']],
                 ['Proxies', sprintf('%d online / %d offline / %d total', $proxiesOnline, $proxiesOffline, $proxiesTotal)],
+                ['Outdated Agents', sprintf('%d (recommended: v%s)', $outdatedProxies, $recommendedAgentVersion)],
                 ['Enabled Devices', (string) $devicesTotal],
                 ['Pending Sync Cycles', (string) $pendingCycles],
                 ['Queued Outbox Batches', (string) $queuedIngestBatches],

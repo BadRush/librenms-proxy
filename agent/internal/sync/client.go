@@ -5,11 +5,13 @@ import (
 	"compress/gzip"
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
 	"fmt"
 	"io"
 	"math/rand/v2"
 	"net/http"
+	"os"
 	"strconv"
 	"strings"
 	"time"
@@ -78,12 +80,68 @@ type IngestResponse struct {
 	Error                     string `json:"error,omitempty"`
 }
 
+// TLSOptions configures optional Private/Internal CA trust and mutual TLS (mTLS) client authentication.
+// TLS 1.3 minimum and strict certificate verification are always enforced.
+type TLSOptions struct {
+	CACertPath     string
+	ClientCertPath string
+	ClientKeyPath  string
+}
+
+// BuildTLSConfig constructs a hardened TLS 1.3 configuration with optional custom CA and mTLS certificates.
+func BuildTLSConfig(opts TLSOptions) (*tls.Config, error) {
+	cfg := &tls.Config{
+		MinVersion: tls.VersionTLS13,
+	}
+
+	caPath := strings.TrimSpace(opts.CACertPath)
+	if caPath != "" {
+		pemBytes, err := os.ReadFile(caPath)
+		if err != nil {
+			return nil, fmt.Errorf("read custom CA cert %q: %w", caPath, err)
+		}
+
+		pool, err := x509.SystemCertPool()
+		if err != nil || pool == nil {
+			pool = x509.NewCertPool()
+		}
+		if !pool.AppendCertsFromPEM(pemBytes) {
+			return nil, fmt.Errorf("parse custom CA cert %q: no valid PEM certificates found", caPath)
+		}
+		cfg.RootCAs = pool
+	}
+
+	certPath := strings.TrimSpace(opts.ClientCertPath)
+	keyPath := strings.TrimSpace(opts.ClientKeyPath)
+	if (certPath != "") != (keyPath != "") {
+		return nil, fmt.Errorf("both --client-cert and --client-key must be provided together for mTLS")
+	}
+	if certPath != "" && keyPath != "" {
+		pair, err := tls.LoadX509KeyPair(certPath, keyPath)
+		if err != nil {
+			return nil, fmt.Errorf("load mTLS client keypair (%q, %q): %w", certPath, keyPath, err)
+		}
+		cfg.Certificates = []tls.Certificate{pair}
+	}
+
+	return cfg, nil
+}
+
 // NewClient constructs a TLS 1.3 hardened outbound HTTP client with gzip ingest and reconnect jitter.
 func NewClient(baseURL, proxyUUID, bearerToken, version string, queue *storage.Queue) *Client {
+	client, _ := NewClientWithTLS(baseURL, proxyUUID, bearerToken, version, queue, TLSOptions{})
+	return client
+}
+
+// NewClientWithTLS constructs a TLS 1.3 hardened outbound HTTP client with optional custom CA and mTLS.
+func NewClientWithTLS(baseURL, proxyUUID, bearerToken, version string, queue *storage.Queue, tlsOpts TLSOptions) (*Client, error) {
+	tlsCfg, err := BuildTLSConfig(tlsOpts)
+	if err != nil {
+		return nil, err
+	}
+
 	transport := &http.Transport{
-		TLSClientConfig: &tls.Config{
-			MinVersion: tls.VersionTLS13,
-		},
+		TLSClientConfig:     tlsCfg,
 		MaxIdleConns:        10,
 		IdleConnTimeout:     60 * time.Second,
 		TLSHandshakeTimeout: 10 * time.Second,
@@ -102,7 +160,7 @@ func NewClient(baseURL, proxyUUID, bearerToken, version string, queue *storage.Q
 			Timeout:   15 * time.Second,
 		},
 		Queue: queue,
-	}
+	}, nil
 }
 
 func (c *Client) Heartbeat(ctx context.Context) (*HeartbeatResponse, error) {

@@ -10,6 +10,7 @@ use BadRush\Proxy\Models\ProxyNode;
 use BadRush\Proxy\Models\ProxyOfflineEvent;
 use BadRush\Proxy\Services\NativeSnmpCredentialResolver;
 use BadRush\Proxy\Services\PollerGroupSyncService;
+use BadRush\Proxy\Services\RecommendedAlertRuleService;
 use BadRush\Proxy\Services\ReverseSnmpRelayService;
 use Illuminate\Contracts\View\View;
 use Illuminate\Database\Eloquent\Collection;
@@ -25,6 +26,7 @@ final class ProxyUiController
         private readonly PollerGroupSyncService $pollerGroupSync,
         private readonly ReverseSnmpRelayService $discoveryRelay,
         private readonly NativeSnmpCredentialResolver $credentialResolver,
+        private readonly RecommendedAlertRuleService $alertRuleService,
     ) {}
 
     public function index(Request $request): View
@@ -68,6 +70,10 @@ final class ProxyUiController
 
         $offlineNodes = $nodes->filter(static fn (ProxyNode $n): bool => $n->status === 'offline')->values();
         $driftThreshold = (int) config('librenms-proxy.clock_skew_warn_seconds', 5);
+        $recommendedAgentVersion = (string) config('librenms-proxy.recommended_agent_version', '0.5.0');
+        $outdatedProxiesCount = $nodes->filter(
+            static fn (ProxyNode $n): bool => $n->isAgentOutdated($recommendedAgentVersion)
+        )->count();
 
         $stats = [
             'proxies_total' => $nodes->count(),
@@ -78,6 +84,7 @@ final class ProxyUiController
             'time_drift_count' => $nodes->filter(
                 static fn (ProxyNode $n): bool => abs((int) $n->last_clock_skew_sec) > $driftThreshold
             )->count(),
+            'outdated_proxies' => $outdatedProxiesCount,
         ];
 
         return view('librenms-proxy::dashboard', [
@@ -102,6 +109,10 @@ final class ProxyUiController
             'autoAlertSchedule' => (bool) config('librenms-proxy.auto_alert_schedule', true),
             'centralUrl' => rtrim($request->getSchemeAndHttpHost() ?: (string) config('app.url', 'https://librenms.example.com'), '/'),
             'agentDockerImage' => (string) config('librenms-proxy.agent_docker_image', 'ghcr.io/badrush/librenms-proxy-agent:latest'),
+            'recommendedAgentVersion' => $recommendedAgentVersion,
+            'outdatedProxiesCount' => $outdatedProxiesCount,
+            'recommendedAlertRules' => $this->alertRuleService->inspectStatus(),
+            'alertRulesTableAvailable' => $this->alertRuleService->isNativeAlertRulesAvailable(),
         ]);
     }
 
@@ -360,5 +371,24 @@ final class ProxyUiController
         return redirect()
             ->route('librenms-proxy.dashboard', ['tab' => 'devices'])
             ->with('proxy_notice', sprintf('Detached %s and returned to Master.', $host));
+    }
+
+    public function installRecommendedAlertRules(): RedirectResponse
+    {
+        $res = $this->alertRuleService->installNativeRules();
+
+        if (! $res['available']) {
+            return redirect()
+                ->route('librenms-proxy.dashboard', ['tab' => 'settings'])
+                ->with('proxy_notice', 'Native LibreNMS alert_rules table not found in this environment.');
+        }
+
+        return redirect()
+            ->route('librenms-proxy.dashboard', ['tab' => 'settings'])
+            ->with('proxy_notice', sprintf(
+                'Recommended alert rules synced: %d created, %d already installed.',
+                $res['created'],
+                $res['existing'],
+            ));
     }
 }

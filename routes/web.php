@@ -24,4 +24,6 @@ Route::prefix('plugins/librenms-proxy')
         Route::post('/devices', [ProxyUiController::class, 'storeSharedIpDevice'])->name('librenms-proxy.devices.store');
         Route::post('/devices/{deviceMap}/discover', [ProxyUiController::class, 'discoverDevice'])->name('librenms-proxy.devices.discover');
         Route::delete('/devices/{deviceMap}', [ProxyUiController::class, 'destroyDevice'])->name('librenms-proxy.devices.destroy');
+
+        Route::post('/alert-rules/install', [ProxyUiController::class, 'installRecommendedAlertRules'])->name('librenms-proxy.alert-rules.install');
     });

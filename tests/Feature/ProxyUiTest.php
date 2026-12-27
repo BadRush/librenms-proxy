@@ -8,6 +8,9 @@ use BadRush\Proxy\Models\ProxyDeviceMap;
 use BadRush\Proxy\Models\ProxyNode;
 use BadRush\Proxy\Models\ProxyOfflineEvent;
 use BadRush\Proxy\Tests\TestCase;
+use Illuminate\Database\Schema\Blueprint;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Schema;
 
 final class ProxyUiTest extends TestCase
 {
@@ -98,5 +101,94 @@ final class ProxyUiTest extends TestCase
         $this->delete("/plugins/librenms-proxy/nodes/{$node->id}")
             ->assertRedirect('/plugins/librenms-proxy?tab=proxies');
         self::assertNull(ProxyNode::query()->find($node->id));
+    }
+
+    public function test_displays_outdated_agent_badge_and_installs_recommended_native_alert_rules_idempotently(): void
+    {
+        config()->set('librenms-proxy.recommended_agent_version', '0.5.0');
+
+        $oldNode = ProxyNode::query()->create([
+            'proxy_uuid' => 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee',
+            'name' => 'Legacy Branch',
+            'site_code' => 'br-old',
+            'tier' => 'micro',
+            'token_hash' => hash('sha256', 'tok-old'),
+            'signing_secret' => 'sec-old',
+            'chain_generation' => 1,
+            'last_chain_hash' => ProxyNode::GENESIS_HASH,
+            'agent_version' => '0.4.1',
+            'status' => 'online',
+        ]);
+
+        $freshNode = ProxyNode::query()->create([
+            'proxy_uuid' => 'bbbbbbbb-cccc-dddd-eeee-ffffffffffff',
+            'name' => 'Current Branch',
+            'site_code' => 'br-new',
+            'tier' => 'full',
+            'token_hash' => hash('sha256', 'tok-new'),
+            'signing_secret' => 'sec-new',
+            'chain_generation' => 1,
+            'last_chain_hash' => ProxyNode::GENESIS_HASH,
+            'agent_version' => '0.5.0',
+            'status' => 'online',
+        ]);
+
+        self::assertTrue($oldNode->isAgentOutdated('0.5.0'));
+        self::assertFalse($freshNode->isAgentOutdated('0.5.0'));
+
+        // Proxies tab shows Update available badge & health CLI reports outdated_proxies = 1
+        $this->get('/plugins/librenms-proxy?tab=proxies')
+            ->assertOk()
+            ->assertSee('v0.4.1')
+            ->assertSee('Update available')
+            ->assertSee('v0.5.0');
+
+        $this->artisan('librenms-proxy:health', ['--json' => true])
+            ->expectsOutputToContain('"recommended_agent_version": "0.5.0"')
+            ->expectsOutputToContain('"outdated_proxies": 1')
+            ->assertExitCode(0);
+
+        // Without native alert_rules table, POST handles gracefully without error
+        $this->post('/plugins/librenms-proxy/alert-rules/install')
+            ->assertRedirect('/plugins/librenms-proxy?tab=settings')
+            ->assertSessionHas('proxy_notice');
+
+        // With native LibreNMS alert_rules table present, install is idempotent
+        Schema::create('alert_rules', function (Blueprint $table): void {
+            $table->id();
+            $table->text('rule')->nullable();
+            $table->string('severity', 32);
+            $table->string('extra', 255);
+            $table->boolean('disabled')->default(false);
+            $table->string('name', 255)->unique();
+            $table->text('query');
+            $table->text('builder')->nullable();
+            $table->string('proc', 80)->nullable();
+            $table->boolean('invert_map')->default(false);
+            $table->text('notes')->nullable();
+        });
+
+        try {
+            $this->post('/plugins/librenms-proxy/alert-rules/install')
+                ->assertRedirect('/plugins/librenms-proxy?tab=settings')
+                ->assertSessionHas('proxy_notice', 'Recommended alert rules synced: 2 created, 0 already installed.');
+
+            self::assertSame(2, DB::table('alert_rules')->count());
+
+            // Calling a second time must be 100% idempotent (0 created, 2 already installed)
+            $this->post('/plugins/librenms-proxy/alert-rules/install')
+                ->assertRedirect('/plugins/librenms-proxy?tab=settings')
+                ->assertSessionHas('proxy_notice', 'Recommended alert rules synced: 0 created, 2 already installed.');
+
+            self::assertSame(2, DB::table('alert_rules')->count());
+
+            $this->get('/plugins/librenms-proxy?tab=settings')
+                ->assertOk()
+                ->assertSee('Proxy WAN Unreachable')
+                ->assertSee('Proxy Ingest Batch Failed')
+                ->assertSee('Installed');
+        } finally {
+            Schema::dropIfExists('alert_rules');
+        }
     }
 }

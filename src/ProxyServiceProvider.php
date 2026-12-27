@@ -22,6 +22,7 @@ use BadRush\Proxy\Services\ManifestCompiler;
 use BadRush\Proxy\Services\NativeSnmpCredentialResolver;
 use BadRush\Proxy\Services\PollerGroupSyncService;
 use BadRush\Proxy\Services\ProxyQueueDrainService;
+use BadRush\Proxy\Services\RecommendedAlertRuleService;
 use BadRush\Proxy\Services\ReverseSnmpRelayService;
 use BadRush\Proxy\Services\RrdReplayService;
 use Illuminate\Cache\RateLimiting\Limit;
@@ -77,6 +78,7 @@ final class ProxyServiceProvider extends ServiceProvider
         $this->app->singleton(LibreNmsNativeSyncService::class);
         $this->app->singleton(ProxyQueueDrainService::class);
         $this->app->singleton(HistoryPruningService::class);
+        $this->app->singleton(RecommendedAlertRuleService::class);
     }
 
     public function boot(): void

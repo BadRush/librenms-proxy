@@ -205,7 +205,15 @@ LIBRENMS_PROXY_TOKEN={{ $rot['bearer_token'] }}</pre>
                     <tbody>
                         @forelse ($nodes as $node)
                             <tr>
-                                <td><strong>{{ $node->name }}</strong> <span class="text-muted">{{ $node->site_code }}</span></td>
+                                <td>
+                                    <strong>{{ $node->name }}</strong> <span class="text-muted">{{ $node->site_code }}</span>
+                                    @if ($node->agent_version)
+                                        <br><small class="text-muted">v{{ ltrim($node->agent_version, 'vV') }}</small>
+                                        @if ($node->isAgentOutdated($recommendedAgentVersion))
+                                            <span class="label label-warning" title="Recommended: v{{ ltrim($recommendedAgentVersion, 'vV') }}">Update available</span>
+                                        @endif
+                                    @endif
+                                </td>
                                 <td><span class="label {{ $node->tier === 'full' ? 'label-info' : 'label-default' }}">{{ ucfirst($node->tier) }}</span></td>
                                 <td>
                                     @if ($node->status === 'online')
@@ -260,7 +268,15 @@ LIBRENMS_PROXY_TOKEN={{ $rot['bearer_token'] }}</pre>
                     <tbody>
                         @forelse ($nodes as $node)
                             <tr>
-                                <td><strong>{{ $node->name }}</strong> <span class="text-muted">{{ $node->site_code }}</span></td>
+                                <td>
+                                    <strong>{{ $node->name }}</strong> <span class="text-muted">{{ $node->site_code }}</span>
+                                    @if ($node->agent_version)
+                                        <br><small class="text-muted">v{{ ltrim($node->agent_version, 'vV') }}</small>
+                                        @if ($node->isAgentOutdated($recommendedAgentVersion))
+                                            <span class="label label-warning" title="Recommended: v{{ ltrim($recommendedAgentVersion, 'vV') }}">Update available</span>
+                                        @endif
+                                    @endif
+                                </td>
                                 <td><code>{{ $node->poller_group_id !== null ? 'PG #'.$node->poller_group_id : '-' }}</code></td>
                                 <td><span class="label {{ $node->tier === 'full' ? 'label-info' : 'label-default' }}">{{ ucfirst($node->tier) }}</span></td>
                                 <td>{{ (int) round($node->poll_interval_sec / 60) }}m &bull; {{ $node->retention_days }}d / {{ $node->max_disk_mb }} MB</td>
@@ -524,9 +540,50 @@ LIBRENMS_PROXY_TOKEN={{ $rot['bearer_token'] }}</pre>
                             <tr><td class="text-muted">RRD Directory</td><td><code>{{ $rrdDir }}</code></td></tr>
                             <tr><td class="text-muted">RRDCached</td><td><code>{{ $rrdcachedAddress }}</code></td></tr>
                             <tr><td class="text-muted">API Rate Limit</td><td><code>{{ $apiRateLimit }} req/min</code></td></tr>
+                            <tr><td class="text-muted">Recommended Agent Version</td><td><code>v{{ ltrim($recommendedAgentVersion, 'vV') }}</code> @if ($outdatedProxiesCount > 0)<span class="label label-warning">{{ $outdatedProxiesCount }} outdated</span>@endif</td></tr>
                         </table>
                     </div>
                 </div>
+            </div>
+        </div>
+
+        <div class="panel panel-default" style="margin-top: 15px;">
+            <div class="panel-heading clearfix">
+                <strong>Recommended Native Alert Rules</strong>
+                <form method="post" action="{{ route('librenms-proxy.alert-rules.install') }}" class="pull-right" style="margin: 0;">
+                    @csrf
+                    <button type="submit" class="btn btn-primary btn-xs" @if (! $alertRulesTableAvailable) disabled title="Native LibreNMS alert_rules table unavailable" @endif>
+                        Install Recommended Alert Rules
+                    </button>
+                </form>
+            </div>
+            <div class="table-responsive">
+                <table class="table table-condensed table-hover" style="margin-bottom: 0;">
+                    <thead>
+                        <tr>
+                            <th>Rule Name</th>
+                            <th>Severity</th>
+                            <th>Status</th>
+                            <th>Description</th>
+                        </tr>
+                    </thead>
+                    <tbody>
+                        @foreach ($recommendedAlertRules as $rule)
+                            <tr>
+                                <td><strong>{{ $rule['name'] }}</strong></td>
+                                <td><span class="label {{ $rule['severity'] === 'critical' ? 'label-danger' : 'label-warning' }}">{{ ucfirst($rule['severity']) }}</span></td>
+                                <td>
+                                    @if ($rule['installed'])
+                                        <span class="label label-success">Installed</span>
+                                    @else
+                                        <span class="label label-default">Not installed</span>
+                                    @endif
+                                </td>
+                                <td class="text-muted">{{ $rule['notes'] }}</td>
+                            </tr>
+                        @endforeach
+                    </tbody>
+                </table>
             </div>
         </div>
     @endif
