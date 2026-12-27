@@ -4,7 +4,9 @@ declare(strict_types=1);
 
 namespace BadRush\Proxy;
 
+use BadRush\Proxy\Console\Commands\DrainProxyQueueCommand;
 use BadRush\Proxy\Console\Commands\ProxyHealthCheckCommand;
+use BadRush\Proxy\Console\Commands\PruneProxyHistoryCommand;
 use BadRush\Proxy\Console\Commands\ScheduleProxyDiscoveryCommand;
 use BadRush\Proxy\Console\Commands\SweepStaleProxiesCommand;
 use BadRush\Proxy\Hooks\DeviceOverview;
@@ -13,11 +15,13 @@ use BadRush\Proxy\Hooks\Settings;
 use BadRush\Proxy\Observers\DevicePollingMethodProxyObserver;
 use BadRush\Proxy\Observers\DeviceProxySyncObserver;
 use BadRush\Proxy\Services\AlertSuppressionService;
+use BadRush\Proxy\Services\HistoryPruningService;
 use BadRush\Proxy\Services\HmacChainVerifier;
 use BadRush\Proxy\Services\LibreNmsNativeSyncService;
 use BadRush\Proxy\Services\ManifestCompiler;
 use BadRush\Proxy\Services\NativeSnmpCredentialResolver;
 use BadRush\Proxy\Services\PollerGroupSyncService;
+use BadRush\Proxy\Services\ProxyQueueDrainService;
 use BadRush\Proxy\Services\ReverseSnmpRelayService;
 use BadRush\Proxy\Services\RrdReplayService;
 use Illuminate\Cache\RateLimiting\Limit;
@@ -71,6 +75,8 @@ final class ProxyServiceProvider extends ServiceProvider
             );
         });
         $this->app->singleton(LibreNmsNativeSyncService::class);
+        $this->app->singleton(ProxyQueueDrainService::class);
+        $this->app->singleton(HistoryPruningService::class);
     }
 
     public function boot(): void
@@ -97,6 +103,8 @@ final class ProxyServiceProvider extends ServiceProvider
                 SweepStaleProxiesCommand::class,
                 ScheduleProxyDiscoveryCommand::class,
                 ProxyHealthCheckCommand::class,
+                PruneProxyHistoryCommand::class,
+                DrainProxyQueueCommand::class,
             ]);
         }
 
@@ -110,6 +118,14 @@ final class ProxyServiceProvider extends ServiceProvider
                 $schedule->command('librenms-proxy:schedule-discovery')
                     ->hourly()
                     ->withoutOverlapping();
+                $schedule->command('librenms-proxy:prune-history')
+                    ->dailyAt('02:30')
+                    ->withoutOverlapping();
+                if (config('librenms-proxy.ingest_mode', 'sync') === 'queue') {
+                    $schedule->command('librenms-proxy:drain-queue')
+                        ->everyMinute()
+                        ->withoutOverlapping();
+                }
             }
         });
 

@@ -49,6 +49,27 @@ final class RrdReplayService
      */
     public const ICMP_PERF_DS = ['avg', 'xmt', 'rcv', 'min', 'max'];
 
+    /**
+     * Native LibreNMS multi-tier RRA retention profile (for 300s step:
+     * 5m x 7 days, 30m x 30 days, 2h x 120 days, 1d x 4 years across AVERAGE/MIN/MAX).
+     *
+     * @var list<string>
+     */
+    public const DEFAULT_RRAS = [
+        'RRA:AVERAGE:0.5:1:2016',
+        'RRA:AVERAGE:0.5:6:1440',
+        'RRA:AVERAGE:0.5:24:1440',
+        'RRA:AVERAGE:0.5:288:1440',
+        'RRA:MIN:0.5:1:2016',
+        'RRA:MIN:0.5:6:1440',
+        'RRA:MIN:0.5:24:1440',
+        'RRA:MIN:0.5:288:1440',
+        'RRA:MAX:0.5:1:2016',
+        'RRA:MAX:0.5:6:1440',
+        'RRA:MAX:0.5:24:1440',
+        'RRA:MAX:0.5:288:1440',
+    ];
+
     public function __construct(
         private readonly string $rrdDir,
         private readonly string $rrdtoolBinary = 'rrdtool',
@@ -56,23 +77,99 @@ final class RrdReplayService
     ) {}
 
     /**
+     * Resolve effective RRA definitions: respects explicit plugin config or native
+     * LibreNMS `rrd_rra` when valid, falling back to `DEFAULT_RRAS`.
+     *
+     * @return list<string>
+     */
+    public function resolveRras(): array
+    {
+        $configured = function_exists('config') ? config('librenms-proxy.rrd_rra') : null;
+        if (($configured === null || $configured === '' || $configured === []) && class_exists('App\\Facades\\LibrenmsConfig')) {
+            $nativeConfigClass = 'App\\Facades\\LibrenmsConfig';
+            $configured = $nativeConfigClass::get('rrd_rra');
+        }
+
+        $candidates = [];
+        if (is_string($configured) && trim($configured) !== '') {
+            $candidates = preg_split('/\s+/', trim($configured)) ?: [];
+        } elseif (is_array($configured)) {
+            foreach ($configured as $item) {
+                if (is_string($item) && trim($item) !== '') {
+                    $candidates[] = trim($item);
+                }
+            }
+        }
+
+        $valid = [];
+        foreach ($candidates as $rra) {
+            if (preg_match('/^RRA:(AVERAGE|MIN|MAX|LAST):[0-9]+(?:\.[0-9]+)?:[1-9]\d*:[1-9]\d*$/', $rra) === 1) {
+                $valid[] = $rra;
+            }
+        }
+
+        return $valid !== [] ? $valid : self::DEFAULT_RRAS;
+    }
+
+    /**
      * Resolve and validate an RRD file path strictly inside $rrdDir.
      */
     public function resolveRrdPath(string $logicalHostname, string $rrdFilename): string
     {
-        $safeHost = preg_replace('/[^A-Za-z0-9._-]/', '_', $logicalHostname) ?? '';
-        $safeFile = preg_replace('/[^A-Za-z0-9._-]/', '_', $rrdFilename) ?? '';
-
-        if ($safeHost === '' || $safeFile === '' || ! str_ends_with($safeFile, '.rrd')) {
+        if (
+            str_contains($logicalHostname, '/')
+            || str_contains($logicalHostname, '\\')
+            || str_contains($logicalHostname, "\0")
+            || str_contains($logicalHostname, '..')
+            || str_contains($rrdFilename, '/')
+            || str_contains($rrdFilename, '\\')
+            || str_contains($rrdFilename, "\0")
+            || str_contains($rrdFilename, '..')
+        ) {
             throw new RuntimeException('Invalid RRD hostname or filename.');
         }
 
-        $hostDir = rtrim($this->rrdDir, DIRECTORY_SEPARATOR).DIRECTORY_SEPARATOR.$safeHost;
+        $safeHost = preg_replace('/[^A-Za-z0-9._-]/', '_', $logicalHostname) ?? '';
+        $safeFile = preg_replace('/[^A-Za-z0-9._-]/', '_', $rrdFilename) ?? '';
+
+        if (
+            $safeHost === ''
+            || $safeHost === '.'
+            || $safeHost === '..'
+            || str_starts_with($safeHost, '.')
+            || str_contains($safeHost, '..')
+            || $safeFile === ''
+            || str_starts_with($safeFile, '.')
+            || str_contains($safeFile, '..')
+            || ! str_ends_with($safeFile, '.rrd')
+        ) {
+            throw new RuntimeException('Invalid RRD hostname or filename.');
+        }
+
+        $baseReal = realpath($this->rrdDir);
+        if ($baseReal === false) {
+            if (! is_dir($this->rrdDir) && ! @mkdir($this->rrdDir, 0775, true) && ! is_dir($this->rrdDir)) {
+                throw new RuntimeException("Failed to create RRD base directory: {$this->rrdDir}");
+            }
+            $baseReal = realpath($this->rrdDir);
+        }
+
+        if ($baseReal === false) {
+            throw new RuntimeException("Failed to resolve RRD base directory: {$this->rrdDir}");
+        }
+
+        $hostDir = rtrim($baseReal, DIRECTORY_SEPARATOR).DIRECTORY_SEPARATOR.$safeHost;
         if (! is_dir($hostDir) && ! @mkdir($hostDir, 0775, true) && ! is_dir($hostDir)) {
             throw new RuntimeException("Failed to create RRD host directory: {$hostDir}");
         }
 
-        return $hostDir.DIRECTORY_SEPARATOR.$safeFile;
+        $hostReal = realpath($hostDir);
+        $expectedPrefix = rtrim($baseReal, DIRECTORY_SEPARATOR).DIRECTORY_SEPARATOR;
+        if ($hostReal === false || ! str_starts_with($hostReal, $expectedPrefix)) {
+            throw new RuntimeException('Resolved RRD host directory escapes configured rrd_dir.');
+        }
+
+        return $hostReal.DIRECTORY_SEPARATOR.$safeFile;
     }
 
     /**
@@ -98,9 +195,9 @@ final class RrdReplayService
             $cmd[] = "DS:{$ds}:GAUGE:{$heartbeat}:0:65535";
         }
 
-        $cmd[] = 'RRA:AVERAGE:0.5:1:2016';
-        $cmd[] = 'RRA:MIN:0.5:1:2016';
-        $cmd[] = 'RRA:MAX:0.5:1:2016';
+        foreach ($this->resolveRras() as $rra) {
+            $cmd[] = $rra;
+        }
 
         $this->runProcess($cmd);
     }
@@ -123,9 +220,7 @@ final class RrdReplayService
             '--step',
             (string) $step,
             "DS:ping:GAUGE:{$heartbeat}:0:65535",
-            'RRA:AVERAGE:0.5:1:2016',
-            'RRA:MIN:0.5:1:2016',
-            'RRA:MAX:0.5:1:2016',
+            ...$this->resolveRras(),
         ];
 
         $this->runProcess($cmd);
@@ -151,11 +246,12 @@ final class RrdReplayService
         ];
 
         foreach (self::PORT_COUNTERS as $ds) {
-            $cmd[] = "DS:{$ds}:DERIVE:{$heartbeat}:0:12500000000";
+            $cmd[] = "DS:{$ds}:DERIVE:{$heartbeat}:0:U";
         }
 
-        $cmd[] = 'RRA:AVERAGE:0.5:1:2016';
-        $cmd[] = 'RRA:MAX:0.5:1:2016';
+        foreach ($this->resolveRras() as $rra) {
+            $cmd[] = $rra;
+        }
 
         $this->runProcess($cmd);
     }
@@ -178,8 +274,7 @@ final class RrdReplayService
             '--step',
             (string) $step,
             "DS:uptime:GAUGE:{$heartbeat}:0:U",
-            'RRA:AVERAGE:0.5:1:2016',
-            'RRA:MAX:0.5:1:2016',
+            ...$this->resolveRras(),
         ]);
     }
 
@@ -201,8 +296,7 @@ final class RrdReplayService
             '--step',
             (string) $step,
             "DS:usage:GAUGE:{$heartbeat}:-273:1000",
-            'RRA:AVERAGE:0.5:1:2016',
-            'RRA:MAX:0.5:1:2016',
+            ...$this->resolveRras(),
         ]);
     }
 
@@ -225,8 +319,7 @@ final class RrdReplayService
             (string) $step,
             "DS:used:GAUGE:{$heartbeat}:0:U",
             "DS:free:GAUGE:{$heartbeat}:0:U",
-            'RRA:AVERAGE:0.5:1:2016',
-            'RRA:MAX:0.5:1:2016',
+            ...$this->resolveRras(),
         ]);
     }
 
@@ -248,9 +341,7 @@ final class RrdReplayService
             '--step',
             (string) $step,
             "DS:sensor:GAUGE:{$heartbeat}:U:U",
-            'RRA:AVERAGE:0.5:1:2016',
-            'RRA:MIN:0.5:1:2016',
-            'RRA:MAX:0.5:1:2016',
+            ...$this->resolveRras(),
         ]);
     }
 

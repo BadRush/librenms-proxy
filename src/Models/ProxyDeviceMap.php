@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace BadRush\Proxy\Models;
 
+use BadRush\Proxy\Casts\EncryptedSnmpProfileCast;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
 use Illuminate\Database\Eloquent\Relations\HasMany;
@@ -56,7 +57,7 @@ class ProxyDeviceMap extends Model
         return [
             'device_id' => 'integer',
             'snmp_port' => 'integer',
-            'snmp_profile' => 'array',
+            'snmp_profile' => EncryptedSnmpProfileCast::class,
             'icmp_enabled' => 'boolean',
             'os_sn_probe_enabled' => 'boolean',
             'last_discovered_at' => 'datetime',

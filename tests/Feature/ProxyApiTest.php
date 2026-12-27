@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace BadRush\Proxy\Tests\Feature;
 
 use BadRush\Proxy\Models\ProxyDeviceMap;
+use BadRush\Proxy\Models\ProxyIngestBatch;
 use BadRush\Proxy\Models\ProxyNode;
 use BadRush\Proxy\Models\ProxyOfflineEvent;
 use BadRush\Proxy\Services\AlertSuppressionService;
@@ -262,5 +263,93 @@ final class ProxyApiTest extends TestCase
             ->firstOrFail();
         self::assertNull($replayed->proxy_device_map_id);
         self::assertSame('warning', $replayed->severity);
+    }
+
+    public function test_reset_chain_allows_reingesting_seq_1_in_new_generation_without_duplicate_key_error(): void
+    {
+        $plainToken = 'lnp_resync_test_token';
+        $signingSecret = 'resync_signing_secret_12345';
+
+        $node = ProxyNode::query()->create([
+            'proxy_uuid' => '77777777-6666-5555-4444-333333333333',
+            'name' => 'Branch Surabaya',
+            'site_code' => 'br-sby-resync',
+            'tier' => 'micro',
+            'token_hash' => hash('sha256', $plainToken),
+            'signing_secret' => $signingSecret,
+            'chain_generation' => 1,
+            'last_chain_hash' => ProxyNode::GENESIS_HASH,
+            'poll_interval_sec' => 300,
+            'status' => 'online',
+        ]);
+
+        ProxyDeviceMap::query()->create([
+            'proxy_node_id' => $node->id,
+            'logical_hostname' => 'br-sby-edge01',
+            'target_ip' => '10.20.1.1',
+        ]);
+
+        $verifier = new HmacChainVerifier;
+        $baseTs = (int) (floor(time() / 300) * 300) - 900;
+        $authHeaders = [
+            'Authorization' => 'Bearer '.$plainToken,
+            'X-Proxy-Id' => $node->proxy_uuid,
+        ];
+
+        $sendBatch = function (int $chainGen, int $seq, int $ts, string $prevHash) use ($node, $signingSecret, $verifier, $authHeaders): string {
+            $rawJson = json_encode([
+                'samples' => [[
+                    'logical_hostname' => 'br-sby-edge01',
+                    'ts' => $ts,
+                    'icmp' => ['status' => 1, 'rtt_avg_ms' => 5.0 + $seq],
+                ]],
+                'events' => [],
+            ], JSON_THROW_ON_ERROR);
+
+            $payloadHash = $verifier->computePayloadHash($rawJson);
+            $chainHash = $verifier->computeChainHash($node->proxy_uuid, $seq, $ts, $prevHash, $payloadHash);
+            $sig = 'sha256='.$verifier->signChainHash($signingSecret, $chainHash);
+
+            $this->postJson('/api/proxy/v1/ingest', [
+                'seq' => $seq,
+                'chain_generation' => $chainGen,
+                'collected_at' => $ts,
+                'prev_hash' => $prevHash,
+                'chain_hash' => $chainHash,
+                'payload_raw' => $rawJson,
+            ], array_merge($authHeaders, [
+                'X-Proxy-Timestamp' => (string) time(),
+                'X-Proxy-Seq' => (string) $seq,
+                'X-Proxy-Chain-Gen' => (string) $chainGen,
+                'X-Proxy-Signature' => $sig,
+            ]))
+                ->assertOk()
+                ->assertJsonPath('status', 'applied')
+                ->assertJsonPath('acked_seq', $seq)
+                ->assertJsonPath('chain_generation', $chainGen);
+
+            return $chainHash;
+        };
+
+        // Generation 1: ingest seq 1 and seq 2
+        $hash1 = $sendBatch(1, 1, $baseTs, ProxyNode::GENESIS_HASH);
+        $sendBatch(1, 2, $baseTs + 300, $hash1);
+
+        // Simulate Central Re-sync (bumps chain_generation to 2 and resets seq/hash anchor)
+        $node->refresh();
+        self::assertSame(2, $node->last_acked_seq);
+        $node->forceFill([
+            'chain_generation' => 2,
+            'last_acked_seq' => 0,
+            'last_chain_hash' => ProxyNode::GENESIS_HASH,
+        ])->save();
+
+        // Generation 2: agent starts fresh from seq=1 — must succeed without duplicate key HTTP 500
+        $sendBatch(2, 1, $baseTs + 600, ProxyNode::GENESIS_HASH);
+
+        // Both generation 1 and generation 2 audit batches must coexist intact
+        self::assertSame(3, ProxyIngestBatch::query()->where('proxy_node_id', $node->id)->count());
+        self::assertSame(2, ProxyIngestBatch::query()->where('proxy_node_id', $node->id)->where('chain_generation', 1)->count());
+        self::assertSame(1, ProxyIngestBatch::query()->where('proxy_node_id', $node->id)->where('chain_generation', 2)->where('seq', 1)->count());
     }
 }

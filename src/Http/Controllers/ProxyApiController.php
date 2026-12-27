@@ -13,6 +13,7 @@ use BadRush\Proxy\Services\AlertSuppressionService;
 use BadRush\Proxy\Services\HmacChainVerifier;
 use BadRush\Proxy\Services\LibreNmsNativeSyncService;
 use BadRush\Proxy\Services\ManifestCompiler;
+use BadRush\Proxy\Services\ProxyQueueDrainService;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
@@ -24,6 +25,7 @@ final class ProxyApiController
         private readonly ManifestCompiler $manifestCompiler,
         private readonly LibreNmsNativeSyncService $nativeSync,
         private readonly AlertSuppressionService $alertSuppression,
+        private readonly ProxyQueueDrainService $queueDrain,
     ) {}
 
     public function heartbeat(Request $request): JsonResponse
@@ -234,10 +236,14 @@ final class ProxyApiController
             $appliedRrdUpdates = 0;
             $appliedEvents = 0;
             $queued = false;
+            $pendingPayload = null;
+            $batchStatus = ProxyIngestBatch::STATUS_APPLIED;
+            $appliedAt = now();
 
             if (config('librenms-proxy.ingest_mode', 'sync') === 'queue') {
-                ApplyProxyBatchJob::dispatch($lockedNode->id, $seq, $samples, $events)
-                    ->onQueue((string) config('librenms-proxy.queue_name', 'default'));
+                $pendingPayload = $this->queueDrain->encodePendingPayload($rawPayloadJson);
+                $batchStatus = ProxyIngestBatch::STATUS_QUEUED;
+                $appliedAt = null;
                 $queued = true;
             } else {
                 $res = $this->nativeSync->applyBatch($lockedNode, $samples, $events);
@@ -247,15 +253,24 @@ final class ProxyApiController
 
             ProxyIngestBatch::query()->create([
                 'proxy_node_id' => $lockedNode->id,
+                'chain_generation' => max(1, (int) ($lockedNode->chain_generation ?? 1)),
                 'seq' => $seq,
                 'collected_at' => $collectedAt,
                 'prev_hash' => $prevHash,
                 'chain_hash' => $verification['computed_chain_hash'],
                 'payload_sha256' => $verification['computed_payload_sha256'],
+                'pending_payload' => $pendingPayload,
                 'sample_count' => count($samples),
-                'status' => 'applied',
+                'status' => $batchStatus,
                 'received_at' => now(),
+                'applied_at' => $appliedAt,
             ]);
+
+            if ($queued) {
+                ApplyProxyBatchJob::dispatch($lockedNode->id)
+                    ->onQueue((string) config('librenms-proxy.queue_name', 'default'))
+                    ->afterCommit();
+            }
 
             $lockedNode->forceFill([
                 'last_acked_seq' => $seq,

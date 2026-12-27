@@ -248,7 +248,14 @@ final class ProxyUiController
     {
         $validated = $request->validate([
             'proxy_node_id' => ['required', 'integer', 'exists:proxy_nodes,id'],
-            'logical_hostname' => ['required', 'string', 'max:191', 'unique:proxy_device_maps,logical_hostname'],
+            'logical_hostname' => [
+                'required',
+                'string',
+                'max:191',
+                'regex:/^[A-Za-z0-9](?:[A-Za-z0-9._-]{0,189}[A-Za-z0-9])?$/',
+                'not_regex:/\.\./',
+                'unique:proxy_device_maps,logical_hostname',
+            ],
             'target_ip' => ['required', 'string', 'max:64'],
             'snmp_version' => ['required', 'in:v2c,v3'],
             'snmp_port' => ['nullable', 'integer', 'min:1', 'max:65535'],

@@ -64,7 +64,19 @@ final class ProxyUiTest extends TestCase
         self::assertSame(0, $node->last_acked_seq);
         self::assertSame(1, ProxyOfflineEvent::query()->where('event_type', 'chain_reset')->count());
 
-        // 5. Add Shared-IP Device shortcut
+        // 5. Reject path-traversal logical_hostname payloads on Shared-IP Device endpoint
+        foreach (['..', '.', '../etc', 'bad..host', 'bad/host'] as $badHost) {
+            $this->post('/plugins/librenms-proxy/devices', [
+                'proxy_node_id' => $node->id,
+                'logical_hostname' => $badHost,
+                'target_ip' => '192.168.1.1',
+                'snmp_version' => 'v2c',
+                'community' => 'ro-branch',
+                'snmp_port' => 161,
+            ])->assertSessionHasErrors('logical_hostname');
+        }
+
+        // 6. Add Shared-IP Device shortcut
         $this->post('/plugins/librenms-proxy/devices', [
             'proxy_node_id' => $node->id,
             'logical_hostname' => 'br-bdg-rtr01',
@@ -76,8 +88,9 @@ final class ProxyUiTest extends TestCase
 
         $map = ProxyDeviceMap::query()->where('logical_hostname', 'br-bdg-rtr01')->firstOrFail();
         self::assertSame('192.168.1.1', $map->target_ip);
+        self::assertSame('ro-branch', $map->snmp_profile['credentials']['community'] ?? null);
 
-        // 6. Detach device & remove proxy
+        // 7. Detach device & remove proxy
         $this->delete("/plugins/librenms-proxy/devices/{$map->id}")
             ->assertRedirect('/plugins/librenms-proxy?tab=devices');
         self::assertNull(ProxyDeviceMap::query()->find($map->id));

@@ -6,6 +6,7 @@ namespace BadRush\Proxy\Console\Commands;
 
 use BadRush\Proxy\Models\ProxyDeviceMap;
 use BadRush\Proxy\Models\ProxyDiscoveryJob;
+use BadRush\Proxy\Models\ProxyIngestBatch;
 use BadRush\Proxy\Models\ProxyNode;
 use Illuminate\Console\Command;
 use Illuminate\Support\Facades\Schema;
@@ -51,8 +52,14 @@ final class ProxyHealthCheckCommand extends Command
         $queuedDiscoveries = $tablesOk
             ? ProxyDiscoveryJob::query()->whereIn('status', [ProxyDiscoveryJob::STATUS_QUEUED, ProxyDiscoveryJob::STATUS_DISPATCHED])->count()
             : 0;
+        $queuedIngestBatches = $tablesOk
+            ? ProxyIngestBatch::query()->where('status', ProxyIngestBatch::STATUS_QUEUED)->count()
+            : 0;
+        $failedIngestBatches = $tablesOk
+            ? ProxyIngestBatch::query()->where('status', ProxyIngestBatch::STATUS_FAILED)->count()
+            : 0;
 
-        $healthy = $tablesOk && $rrdWritable && $rrdAvailable && $proxiesOffline === 0;
+        $healthy = $tablesOk && $rrdWritable && $rrdAvailable && $proxiesOffline === 0 && $failedIngestBatches === 0;
 
         $report = [
             'status' => $healthy ? 'healthy' : ($tablesOk && $rrdAvailable ? 'degraded' : 'unhealthy'),
@@ -70,6 +77,8 @@ final class ProxyHealthCheckCommand extends Command
             'pending_cycles' => $pendingCycles,
             'drifting_proxies' => $driftingProxies,
             'queued_discovery_jobs' => $queuedDiscoveries,
+            'queued_ingest_batches' => $queuedIngestBatches,
+            'failed_ingest_batches' => $failedIngestBatches,
         ];
 
         if ((bool) $this->option('json')) {
@@ -89,6 +98,8 @@ final class ProxyHealthCheckCommand extends Command
                 ['Proxies', sprintf('%d online / %d offline / %d total', $proxiesOnline, $proxiesOffline, $proxiesTotal)],
                 ['Enabled Devices', (string) $devicesTotal],
                 ['Pending Sync Cycles', (string) $pendingCycles],
+                ['Queued Outbox Batches', (string) $queuedIngestBatches],
+                ['Failed Ingest Batches', (string) $failedIngestBatches],
                 ['Time Drift Proxies', (string) $driftingProxies],
                 ['Active Discovery Jobs', (string) $queuedDiscoveries],
             ],

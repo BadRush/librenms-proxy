@@ -477,7 +477,14 @@ LIBRENMS_PROXY_TOKEN={{ $rot['bearer_token'] }}</pre>
                                         <td><code>{{ $batch->proxyNode?->site_code ?? '-' }}</code></td>
                                         <td>{{ \Illuminate\Support\Carbon::createFromTimestamp($batch->collected_at)->format('Y-m-d H:i') }}</td>
                                         <td>{{ $batch->sample_count }}</td>
-                                        <td><span class="label label-success">{{ $batch->status === 'applied' ? 'Synced' : ucfirst($batch->status) }}</span></td>
+                                        @php
+                                            $batchBadgeClass = match ($batch->status) {
+                                                'applied' => 'label-success',
+                                                'queued' => 'label-info',
+                                                default => 'label-danger',
+                                            };
+                                        @endphp
+                                        <td><span class="label {{ $batchBadgeClass }}">{{ $batch->status === 'applied' ? 'Synced' : ucfirst($batch->status) }}</span></td>
                                     </tr>
                                 @empty
                                     <tr><td colspan="4" class="text-muted text-center">No sync logs yet.</td></tr>

@@ -17,7 +17,7 @@ import (
 	proxysync "github.com/BadRush/librenms-proxy/agent/internal/sync"
 )
 
-const agentVersion = "0.4.0"
+const agentVersion = "0.4.1"
 
 func main() {
 	centralURL := flag.String("central-url", envOrDefault("LIBRENMS_PROXY_CENTRAL_URL", "https://librenms.local"), "Central LibreNMS HTTPS URL")

@@ -6,6 +6,8 @@ namespace BadRush\Proxy\Tests\Feature;
 
 use BadRush\Proxy\Services\RrdReplayService;
 use BadRush\Proxy\Tests\TestCase;
+use RuntimeException;
+use Symfony\Component\Process\Process;
 
 final class RrdZeroGapReplayTest extends TestCase
 {
@@ -93,5 +95,69 @@ final class RrdZeroGapReplayTest extends TestCase
         self::assertSame(0, $rrd->fetchRange($cpuRrd, $t0 + $step, $t0 + (6 * $step), 'AVERAGE', ['usage'])['nan']);
         self::assertSame(0, $rrd->fetchRange($memRrd, $t0 + $step, $t0 + (6 * $step), 'AVERAGE', ['used', 'free'])['nan']);
         self::assertSame(0, $rrd->fetchRange($sensorRrd, $t0 + $step, $t0 + (6 * $step), 'AVERAGE', ['sensor'])['nan']);
+    }
+
+    public function test_created_rrds_have_native_multi_tier_rras_and_unbounded_port_counter_max(): void
+    {
+        /** @var RrdReplayService $rrd */
+        $rrd = $this->app->make(RrdReplayService::class);
+        $t0 = 1766678400;
+
+        $portRrd = $rrd->resolveRrdPath('br-core-400g', 'port-id400.rrd');
+        $rrd->ensurePortRrd($portRrd, $t0, 300, 600);
+
+        $infoProc = new Process(['rrdtool', 'info', $portRrd]);
+        $infoProc->mustRun();
+        $info = $infoProc->getOutput();
+
+        // Port DS upper bound must be U (reported by rrdtool info as NaN) to support >100Gbps uplinks
+        self::assertStringContainsString('ds[INOCTETS].max = NaN', $info);
+        self::assertStringContainsString('ds[OUTOCTETS].max = NaN', $info);
+
+        // Multi-tier native LibreNMS RRAs (5m/7d, 30m/30d, 2h/120d, 1d/4y across AVERAGE/MIN/MAX)
+        self::assertStringContainsString('rra[0].cf = "AVERAGE"', $info);
+        self::assertStringContainsString('rra[0].pdp_per_row = 1', $info);
+        self::assertStringContainsString('rra[3].cf = "AVERAGE"', $info);
+        self::assertStringContainsString('rra[3].pdp_per_row = 288', $info);
+        self::assertStringContainsString('rra[3].rows = 1440', $info);
+        self::assertStringContainsString('rra[4].cf = "MIN"', $info);
+        self::assertStringContainsString('rra[8].cf = "MAX"', $info);
+        self::assertStringContainsString('rra[11].cf = "MAX"', $info);
+        self::assertStringContainsString('rra[11].pdp_per_row = 288', $info);
+
+        // Custom rrd_rra config is honored while rejecting malformed/injected tokens
+        config()->set('librenms-proxy.rrd_rra', 'RRA:AVERAGE:0.5:1:500 --bad-flag RRA:MAX:0.5:12:720');
+        self::assertSame(
+            ['RRA:AVERAGE:0.5:1:500', 'RRA:MAX:0.5:12:720'],
+            $rrd->resolveRras(),
+        );
+    }
+
+    public function test_resolve_rrd_path_blocks_path_traversal_and_hidden_segments(): void
+    {
+        /** @var RrdReplayService $rrd */
+        $rrd = $this->app->make(RrdReplayService::class);
+
+        $invalidInputs = [
+            ['..', 'icmp-perf.rrd'],
+            ['.', 'icmp-perf.rrd'],
+            ['../escape', 'icmp-perf.rrd'],
+            ['.hidden', 'icmp-perf.rrd'],
+            ['a..b', 'icmp-perf.rrd'],
+            ['branch/sub', 'icmp-perf.rrd'],
+            ['branch\\sub', 'icmp-perf.rrd'],
+            ['br-valid', '../escape.rrd'],
+            ['br-valid', '.hidden.rrd'],
+            ['br-valid', 'not-rrd.txt'],
+        ];
+
+        foreach ($invalidInputs as [$host, $file]) {
+            try {
+                $rrd->resolveRrdPath($host, $file);
+                self::fail("Expected RuntimeException for host='{$host}', file='{$file}'");
+            } catch (RuntimeException) {
+                $this->addToAssertionCount(1);
+            }
+        }
     }
 }

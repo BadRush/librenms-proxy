@@ -22,6 +22,16 @@ return [
     */
     'ingest_mode' => env('LIBRENMS_PROXY_INGEST_MODE', 'sync'),
     'queue_name' => env('LIBRENMS_PROXY_QUEUE', 'default'),
+    'queue_drain_batch_limit' => (int) env('LIBRENMS_PROXY_QUEUE_DRAIN_BATCH_LIMIT', 100),
+
+    /*
+    |--------------------------------------------------------------------------
+    | Operational History Retention (Days — Scheduled Daily Pruning)
+    |--------------------------------------------------------------------------
+    */
+    'batch_history_retention_days' => (int) env('LIBRENMS_PROXY_BATCH_RETENTION_DAYS', 30),
+    'event_history_retention_days' => (int) env('LIBRENMS_PROXY_EVENT_RETENTION_DAYS', 90),
+    'discovery_history_retention_days' => (int) env('LIBRENMS_PROXY_DISCOVERY_RETENTION_DAYS', 30),
 
     /*
     |--------------------------------------------------------------------------
@@ -70,6 +80,7 @@ return [
     'rrd_dir' => env('LIBRENMS_PROXY_RRD_DIR'),
     'rrdtool_binary' => env('LIBRENMS_PROXY_RRDTOOL', 'rrdtool'),
     'rrdcached_address' => env('LIBRENMS_PROXY_RRDCACHED', null),
+    'rrd_rra' => env('LIBRENMS_PROXY_RRD_RRA'),
 
     /*
     |--------------------------------------------------------------------------
