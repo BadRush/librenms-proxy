@@ -69,6 +69,7 @@ final class LibreNmsNativeSyncService
         $hasProcessorsTable = Schema::hasTable('processors');
         $hasMempoolsTable = Schema::hasTable('mempools');
         $hasSensorsTable = Schema::hasTable('sensors');
+        $hasBgpPeersTable = Schema::hasTable('bgpPeers');
 
         foreach ($samples as $sample) {
             $logicalHost = (string) ($sample['logical_hostname'] ?? '');
@@ -307,7 +308,62 @@ final class LibreNmsNativeSyncService
                 }
             }
 
-            // 8. Sync native `devices.last_polled` & device state
+            // 8. BGP Peers (`bgp-{peer}.rrd` + native `bgpPeers` table)
+            if (isset($sample['bgp_peers']) && is_array($sample['bgp_peers'])) {
+                foreach ($sample['bgp_peers'] as $peer) {
+                    if (! is_array($peer)) {
+                        continue;
+                    }
+                    $peerId = is_string($peer['identifier'] ?? null) && trim($peer['identifier']) !== ''
+                        ? trim($peer['identifier'])
+                        : (is_string($peer['peer_ip'] ?? null) ? trim($peer['peer_ip']) : '');
+                    if ($peerId === '') {
+                        continue;
+                    }
+
+                    $safePeer = preg_replace('/[^A-Za-z0-9._-]/', '_', $peerId) ?: 'peer';
+                    $outUpdates = max(0, (int) ($peer['out_updates'] ?? 0));
+                    $inUpdates = max(0, (int) ($peer['in_updates'] ?? 0));
+                    $outTotal = max(0, (int) ($peer['out_total_messages'] ?? 0));
+                    $inTotal = max(0, (int) ($peer['in_total_messages'] ?? 0));
+                    $established = max(0, (int) ($peer['established_time'] ?? 0));
+
+                    $rrdPath = $this->rrdReplay->resolveRrdPath($logicalHost, "bgp-{$safePeer}.rrd");
+                    $this->rrdReplay->ensureBgpRrd($rrdPath, $ts, $step, $step * 2);
+                    $res = $this->rrdReplay->replaySamples(
+                        $rrdPath,
+                        [['ts' => $ts, 'values' => [$outUpdates, $inUpdates, $outTotal, $inTotal, $established]]],
+                        RrdReplayService::BGP_DS,
+                    );
+                    $applied += $res['applied'];
+
+                    if ($hasBgpPeersTable && $deviceId !== null) {
+                        $bgpUpdates = [
+                            'bgpPeerOutUpdates' => $outUpdates,
+                            'bgpPeerInUpdates' => $inUpdates,
+                            'bgpPeerOutTotalMessages' => $outTotal,
+                            'bgpPeerInTotalMessages' => $inTotal,
+                            'bgpPeerFsmEstablishedTime' => $established,
+                        ];
+                        if (is_string($peer['state'] ?? null) && $peer['state'] !== '') {
+                            $bgpUpdates['bgpPeerState'] = substr($peer['state'], 0, 32);
+                        }
+                        if (is_string($peer['admin_status'] ?? null) && $peer['admin_status'] !== '') {
+                            $bgpUpdates['bgpPeerAdminStatus'] = substr($peer['admin_status'], 0, 32);
+                        }
+                        if (isset($peer['in_update_elapsed_time']) && is_numeric($peer['in_update_elapsed_time'])) {
+                            $bgpUpdates['bgpPeerInUpdateElapsedTime'] = max(0, (int) $peer['in_update_elapsed_time']);
+                        }
+
+                        DB::table('bgpPeers')
+                            ->where('device_id', $deviceId)
+                            ->where('bgpPeerIdentifier', $peerId)
+                            ->update($bgpUpdates);
+                    }
+                }
+            }
+
+            // 9. Sync native `devices.last_polled` & device state
             if ($hasDevicesTable && $deviceId !== null) {
                 $deviceUpdates['last_polled'] = Carbon::createFromTimestamp($ts)->toDateTimeString();
                 DB::table('devices')->where('device_id', $deviceId)->update($deviceUpdates);

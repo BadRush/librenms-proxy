@@ -23,4 +23,13 @@ func TestHelpersOIDAndFormatters(t *testing.T) {
 	if got := ifTypeName(161); got != "ieee8023adLag" {
 		t.Fatalf("expected ieee8023adLag, got %q", got)
 	}
+	if got := BGPStateName(6); got != "established" {
+		t.Fatalf("expected established, got %q", got)
+	}
+	if got := BGPStateName(3); got != "active" {
+		t.Fatalf("expected active, got %q", got)
+	}
+	if got := BGPAdminStatusName(2); got != "start" {
+		t.Fatalf("expected start, got %q", got)
+	}
 }

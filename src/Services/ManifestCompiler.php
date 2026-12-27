@@ -74,14 +74,17 @@ final class ManifestCompiler
         $hasProcessors = Schema::hasTable('processors');
         $hasMempools = Schema::hasTable('mempools');
         $hasSensors = Schema::hasTable('sensors');
+        $hasSensorUserFunc = $hasSensors && Schema::hasColumn('sensors', 'user_func');
+        $hasBgpPeers = Schema::hasTable('bgpPeers');
 
         $devices = $maps
-            ->map(function (ProxyDeviceMap $map) use ($hasPorts, $hasProcessors, $hasMempools, $hasSensors): array {
+            ->map(function (ProxyDeviceMap $map) use ($hasPorts, $hasProcessors, $hasMempools, $hasSensors, $hasSensorUserFunc, $hasBgpPeers): array {
                 $profile = $map->snmp_profile ?? [];
                 $ports = is_array($profile['ports'] ?? null) ? $profile['ports'] : [];
                 $processors = is_array($profile['processors'] ?? null) ? $profile['processors'] : [];
                 $mempools = is_array($profile['mempools'] ?? null) ? $profile['mempools'] : [];
                 $sensors = is_array($profile['sensors'] ?? null) ? $profile['sensors'] : [];
+                $bgpPeers = is_array($profile['bgp_peers'] ?? null) ? $profile['bgp_peers'] : [];
 
                 if ($map->device_id !== null) {
                     if ($ports === [] && $hasPorts) {
@@ -145,18 +148,42 @@ final class ManifestCompiler
                     }
 
                     if ($sensors === [] && $hasSensors) {
+                        $sensorCols = ['sensor_id', 'sensor_class', 'sensor_type', 'sensor_index', 'sensor_oid', 'sensor_divisor', 'sensor_multiplier'];
+                        if ($hasSensorUserFunc) {
+                            $sensorCols[] = 'user_func';
+                        }
                         $sensors = DB::table('sensors')
                             ->where('device_id', $map->device_id)
                             ->orderBy('sensor_id')
-                            ->get(['sensor_id', 'sensor_class', 'sensor_type', 'sensor_index', 'sensor_oid', 'sensor_divisor', 'sensor_multiplier'])
-                            ->map(static fn (object $s): array => [
-                                'sensor_id' => (int) $s->sensor_id,
-                                'class' => (string) $s->sensor_class,
-                                'type' => (string) $s->sensor_type,
-                                'index' => (string) $s->sensor_index,
-                                'oid' => (string) $s->sensor_oid,
-                                'divisor' => (float) ($s->sensor_divisor ?: 1),
-                                'multiplier' => (float) ($s->sensor_multiplier ?: 1),
+                            ->get($sensorCols)
+                            ->map(static function (object $s) use ($hasSensorUserFunc): array {
+                                $row = [
+                                    'sensor_id' => (int) $s->sensor_id,
+                                    'class' => (string) $s->sensor_class,
+                                    'type' => (string) $s->sensor_type,
+                                    'index' => (string) $s->sensor_index,
+                                    'oid' => (string) $s->sensor_oid,
+                                    'divisor' => (float) ($s->sensor_divisor ?: 1),
+                                    'multiplier' => (float) ($s->sensor_multiplier ?: 1),
+                                ];
+                                if ($hasSensorUserFunc && is_string($s->user_func ?? null) && trim($s->user_func) !== '') {
+                                    $row['user_func'] = trim($s->user_func);
+                                }
+
+                                return $row;
+                            })
+                            ->all();
+                    }
+
+                    if ($bgpPeers === [] && $hasBgpPeers) {
+                        $bgpPeers = DB::table('bgpPeers')
+                            ->where('device_id', $map->device_id)
+                            ->orderBy('bgpPeer_id')
+                            ->get(['bgpPeerIdentifier', 'bgpPeerRemoteAddr', 'bgpPeerRemoteAs'])
+                            ->map(static fn (object $b): array => [
+                                'peer_ip' => (string) ($b->bgpPeerRemoteAddr ?: $b->bgpPeerIdentifier),
+                                'identifier' => (string) $b->bgpPeerIdentifier,
+                                'remote_as' => (int) $b->bgpPeerRemoteAs,
                             ])
                             ->all();
                     }
@@ -179,6 +206,7 @@ final class ManifestCompiler
                     'processors' => $processors,
                     'mempools' => $mempools,
                     'sensors' => $sensors,
+                    'bgp_peers' => $bgpPeers,
                 ];
             })
             ->values()

@@ -3,6 +3,7 @@ package poller
 import (
 	"context"
 	"fmt"
+	"math"
 	"os/exec"
 	"regexp"
 	"strconv"
@@ -40,6 +41,7 @@ type DeviceTarget struct {
 	Processors       []ProcessorTarget `json:"processors,omitempty"`
 	Mempools         []MempoolTarget   `json:"mempools,omitempty"`
 	Sensors          []SensorTarget    `json:"sensors,omitempty"`
+	BGPPeers         []BGPPeerTarget   `json:"bgp_peers,omitempty"`
 }
 
 // SNMPCreds holds v2c or v3 parameters delivered over TLS 1.3.
@@ -85,6 +87,13 @@ type SensorTarget struct {
 	OID        string  `json:"oid"`
 	Divisor    float64 `json:"divisor"`
 	Multiplier float64 `json:"multiplier"`
+	UserFunc   string  `json:"user_func,omitempty"`
+}
+
+type BGPPeerTarget struct {
+	PeerIP     string `json:"peer_ip"`
+	Identifier string `json:"identifier,omitempty"`
+	RemoteAS   int64  `json:"remote_as,omitempty"`
 }
 
 // BatchPayload is the canonical JSON structure signed and uploaded to Central.
@@ -103,6 +112,7 @@ type DeviceSample struct {
 	Processors      []ProcessorSample `json:"processors,omitempty"`
 	Mempools        []MempoolSample   `json:"mempools,omitempty"`
 	Sensors         []SensorSample    `json:"sensors,omitempty"`
+	BGPPeers        []BGPPeerSample   `json:"bgp_peers,omitempty"`
 }
 
 type ICMPSample struct {
@@ -163,6 +173,20 @@ type SensorSample struct {
 	Value    float64 `json:"value"`
 }
 
+type BGPPeerSample struct {
+	PeerIP              string `json:"peer_ip"`
+	Identifier          string `json:"identifier"`
+	RemoteAS            int64  `json:"remote_as,omitempty"`
+	State               string `json:"state"`
+	AdminStatus         string `json:"admin_status"`
+	InUpdates           uint64 `json:"in_updates"`
+	OutUpdates          uint64 `json:"out_updates"`
+	InTotalMessages     uint64 `json:"in_total_messages"`
+	OutTotalMessages    uint64 `json:"out_total_messages"`
+	EstablishedTime     uint64 `json:"established_time"`
+	InUpdateElapsedTime uint64 `json:"in_update_elapsed_time"`
+}
+
 type OfflineEvent struct {
 	DeviceMapID *int64 `json:"device_map_id,omitempty"`
 	EventType   string `json:"event_type"`
@@ -183,6 +207,7 @@ type EdgeCollector struct {
 
 	mu            sync.Mutex
 	lastReachable map[string]bool
+	lastBGPState  map[string]string
 	probeDeviceFn func(ctx context.Context, dev DeviceTarget, now int64) (DeviceSample, bool)
 }
 
@@ -198,6 +223,7 @@ func NewEdgeCollectorWithWorkers(timeout time.Duration, workers int) *EdgeCollec
 		Timeout:       timeout,
 		Workers:       workers,
 		lastReachable: make(map[string]bool),
+		lastBGPState:  make(map[string]string),
 	}
 	c.probeDeviceFn = c.pollSingleDevice
 	return c
@@ -280,6 +306,11 @@ func (c *EdgeCollector) PollAll(ctx context.Context, manifest Manifest, now int6
 		payload.Samples = append(payload.Samples, res.sample)
 		if evt := c.evaluateStateTransition(res.dev, res.reachable, now); evt != nil {
 			payload.Events = append(payload.Events, *evt)
+		}
+		for _, peer := range res.sample.BGPPeers {
+			if evt := c.evaluateBGPTransition(res.dev, peer, now); evt != nil {
+				payload.Events = append(payload.Events, *evt)
+			}
 		}
 	}
 
@@ -552,20 +583,140 @@ func (c *EdgeCollector) pollSNMP(dev DeviceTarget, sample *DeviceSample) {
 			Class:    s.Class,
 			Type:     s.Type,
 			Index:    s.Index,
-			Value:    ScaleSensorValue(rawVal, s.Multiplier, s.Divisor),
+			Value:    ScaleSensorValueWithFunc(rawVal, s.Multiplier, s.Divisor, s.UserFunc),
+		})
+	}
+
+	// 6. BGP4-MIB Peer Polling (state, updates, total messages, FSM established time)
+	for _, peer := range dev.BGPPeers {
+		ip := strings.TrimSpace(peer.PeerIP)
+		if ip == "" {
+			continue
+		}
+		oids := []string{
+			fmt.Sprintf(".1.3.6.1.2.1.15.3.1.2.%s", ip),  // bgpPeerState
+			fmt.Sprintf(".1.3.6.1.2.1.15.3.1.3.%s", ip),  // bgpPeerAdminStatus
+			fmt.Sprintf(".1.3.6.1.2.1.15.3.1.10.%s", ip), // bgpPeerInUpdates
+			fmt.Sprintf(".1.3.6.1.2.1.15.3.1.11.%s", ip), // bgpPeerOutUpdates
+			fmt.Sprintf(".1.3.6.1.2.1.15.3.1.12.%s", ip), // bgpPeerInTotalMessages
+			fmt.Sprintf(".1.3.6.1.2.1.15.3.1.13.%s", ip), // bgpPeerOutTotalMessages
+			fmt.Sprintf(".1.3.6.1.2.1.15.3.1.16.%s", ip), // bgpPeerFsmEstablishedTime
+			fmt.Sprintf(".1.3.6.1.2.1.15.3.1.24.%s", ip), // bgpPeerInUpdateElapsedTime
+		}
+		res, err := client.Get(oids)
+		if err != nil || res == nil || len(res.Variables) < 8 {
+			continue
+		}
+		if res.Variables[0].Type == gosnmp.NoSuchObject || res.Variables[0].Type == gosnmp.NoSuchInstance {
+			continue
+		}
+		stateCode := int(gosnmp.ToBigInt(res.Variables[0].Value).Int64())
+		adminCode := int(gosnmp.ToBigInt(res.Variables[1].Value).Int64())
+		ident := strings.TrimSpace(peer.Identifier)
+		if ident == "" {
+			ident = ip
+		}
+		sample.BGPPeers = append(sample.BGPPeers, BGPPeerSample{
+			PeerIP:              ip,
+			Identifier:          ident,
+			RemoteAS:            peer.RemoteAS,
+			State:               bgpStateCodeToName(stateCode),
+			AdminStatus:         bgpAdminCodeToName(adminCode),
+			InUpdates:           gosnmp.ToBigInt(res.Variables[2].Value).Uint64(),
+			OutUpdates:          gosnmp.ToBigInt(res.Variables[3].Value).Uint64(),
+			InTotalMessages:     gosnmp.ToBigInt(res.Variables[4].Value).Uint64(),
+			OutTotalMessages:    gosnmp.ToBigInt(res.Variables[5].Value).Uint64(),
+			EstablishedTime:     gosnmp.ToBigInt(res.Variables[6].Value).Uint64(),
+			InUpdateElapsedTime: gosnmp.ToBigInt(res.Variables[7].Value).Uint64(),
 		})
 	}
 }
 
+func (c *EdgeCollector) evaluateBGPTransition(dev DeviceTarget, peer BGPPeerSample, now int64) *OfflineEvent {
+	key := dev.LogicalHostname + "|" + peer.PeerIP
+	c.mu.Lock()
+	prev, seen := c.lastBGPState[key]
+	c.lastBGPState[key] = peer.State
+	c.mu.Unlock()
+
+	if seen && prev == "established" && peer.State != "established" {
+		idCopy := dev.DeviceMapID
+		return &OfflineEvent{
+			DeviceMapID: &idCopy,
+			EventType:   "bgp_peer_down_offline",
+			Severity:    "critical",
+			OccurredAt:  now,
+			Message:     fmt.Sprintf("BGP peer %s (AS%d) on %s changed %s -> %s", peer.PeerIP, peer.RemoteAS, dev.LogicalHostname, prev, peer.State),
+		}
+	}
+	if seen && prev != "established" && peer.State == "established" {
+		idCopy := dev.DeviceMapID
+		return &OfflineEvent{
+			DeviceMapID: &idCopy,
+			EventType:   "bgp_peer_up_offline",
+			Severity:    "info",
+			OccurredAt:  now,
+			Message:     fmt.Sprintf("BGP peer %s (AS%d) on %s recovered -> established", peer.PeerIP, peer.RemoteAS, dev.LogicalHostname),
+		}
+	}
+	return nil
+}
+
+func bgpStateCodeToName(code int) string {
+	switch code {
+	case 1:
+		return "idle"
+	case 2:
+		return "connect"
+	case 3:
+		return "active"
+	case 4:
+		return "opensent"
+	case 5:
+		return "openconfirm"
+	case 6:
+		return "established"
+	default:
+		return "unknown"
+	}
+}
+
+func bgpAdminCodeToName(code int) string {
+	if code == 2 {
+		return "start"
+	}
+	return "stop"
+}
+
 // ScaleSensorValue applies LibreNMS sensor multiplier/divisor scaling safely.
 func ScaleSensorValue(raw, multiplier, divisor float64) float64 {
+	return ScaleSensorValueWithFunc(raw, multiplier, divisor, "")
+}
+
+// ScaleSensorValueWithFunc applies LibreNMS multiplier/divisor scaling plus optical dBm conversions.
+func ScaleSensorValueWithFunc(raw, multiplier, divisor float64, userFunc string) float64 {
 	if multiplier == 0 {
 		multiplier = 1
 	}
 	if divisor == 0 {
 		divisor = 1
 	}
-	return (raw * multiplier) / divisor
+	val := (raw * multiplier) / divisor
+
+	switch strings.ToLower(strings.TrimSpace(userFunc)) {
+	case "uw_to_dbm":
+		if val <= 0 {
+			return -40.0
+		}
+		return math.Round(10*math.Log10(val/1000.0)*100) / 100
+	case "mw_to_dbm":
+		if val <= 0 {
+			return -40.0
+		}
+		return math.Round(10*math.Log10(val)*100) / 100
+	default:
+		return val
+	}
 }
 
 func asString(v any) string {

@@ -50,6 +50,19 @@ final class RrdReplayService
     public const ICMP_PERF_DS = ['avg', 'xmt', 'rcv', 'min', 'max'];
 
     /**
+     * Exact native LibreNMS 26.x `bgp-{peer}.rrd` dataset list (`LibreNMS\Modules\BgpPeers`).
+     *
+     * @var list<string>
+     */
+    public const BGP_DS = [
+        'bgpPeerOutUpdates',
+        'bgpPeerInUpdates',
+        'bgpPeerOutTotal',
+        'bgpPeerInTotal',
+        'bgpPeerEstablished',
+    ];
+
+    /**
      * Native LibreNMS multi-tier RRA retention profile (for 300s step:
      * 5m x 7 days, 30m x 30 days, 2h x 120 days, 1d x 4 years across AVERAGE/MIN/MAX).
      *
@@ -341,6 +354,32 @@ final class RrdReplayService
             '--step',
             (string) $step,
             "DS:sensor:GAUGE:{$heartbeat}:U:U",
+            ...$this->resolveRras(),
+        ]);
+    }
+
+    /**
+     * Ensure a native LibreNMS 26.x `bgp-{peer}.rrd` exists (`LibreNMS\Modules\BgpPeers`).
+     */
+    public function ensureBgpRrd(string $rrdPath, int $startEpoch, int $step = 300, int $heartbeat = 600): void
+    {
+        if (is_file($rrdPath)) {
+            return;
+        }
+
+        $this->runProcess([
+            $this->rrdtoolBinary,
+            'create',
+            $rrdPath,
+            '--start',
+            (string) ($startEpoch - $step),
+            '--step',
+            (string) $step,
+            "DS:bgpPeerOutUpdates:COUNTER:{$heartbeat}:U:100000000000",
+            "DS:bgpPeerInUpdates:COUNTER:{$heartbeat}:U:100000000000",
+            "DS:bgpPeerOutTotal:COUNTER:{$heartbeat}:U:100000000000",
+            "DS:bgpPeerInTotal:COUNTER:{$heartbeat}:U:100000000000",
+            "DS:bgpPeerEstablished:GAUGE:{$heartbeat}:0:U",
             ...$this->resolveRras(),
         ]);
     }

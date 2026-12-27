@@ -20,6 +20,7 @@ use BadRush\Proxy\Services\HmacChainVerifier;
 use BadRush\Proxy\Services\LibreNmsNativeSyncService;
 use BadRush\Proxy\Services\ManifestCompiler;
 use BadRush\Proxy\Services\NativeSnmpCredentialResolver;
+use BadRush\Proxy\Services\NativeYamlDiscoveryCompiler;
 use BadRush\Proxy\Services\PollerGroupSyncService;
 use BadRush\Proxy\Services\ProxyQueueDrainService;
 use BadRush\Proxy\Services\RecommendedAlertRuleService;
@@ -47,6 +48,7 @@ final class ProxyServiceProvider extends ServiceProvider
 
         $this->app->singleton(HmacChainVerifier::class);
         $this->app->singleton(NativeSnmpCredentialResolver::class);
+        $this->app->singleton(NativeYamlDiscoveryCompiler::class);
         $this->app->singleton(ReverseSnmpRelayService::class);
         $this->app->singleton(ManifestCompiler::class);
         $this->app->singleton(AlertSuppressionService::class);

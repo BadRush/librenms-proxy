@@ -59,6 +59,7 @@ return [
     'auto_discover_new_devices' => (bool) env('LIBRENMS_PROXY_AUTO_DISCOVER_NEW', true),
     'discovery_interval_hours' => (int) env('LIBRENMS_PROXY_DISCOVERY_INTERVAL_HOURS', 24),
     'discovery_job_timeout_seconds' => (int) env('LIBRENMS_PROXY_DISCOVERY_TIMEOUT_SECONDS', 180),
+    'librenms_definitions_dir' => env('LIBRENMS_PROXY_DEFINITIONS_DIR'),
 
     /*
     |--------------------------------------------------------------------------
@@ -89,5 +90,5 @@ return [
     */
     'agent_binary_dir' => env('LIBRENMS_PROXY_AGENT_BINARY_DIR'),
     'agent_docker_image' => env('LIBRENMS_PROXY_AGENT_IMAGE', 'ghcr.io/badrush/librenms-proxy-agent:latest'),
-    'recommended_agent_version' => env('LIBRENMS_PROXY_RECOMMENDED_AGENT_VERSION', '0.5.0'),
+    'recommended_agent_version' => env('LIBRENMS_PROXY_RECOMMENDED_AGENT_VERSION', '0.6.0'),
 ];

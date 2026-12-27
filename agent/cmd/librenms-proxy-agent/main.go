@@ -18,7 +18,7 @@ import (
 	proxysync "github.com/BadRush/librenms-proxy/agent/internal/sync"
 )
 
-const agentVersion = "0.5.0"
+const agentVersion = "0.6.0"
 
 func main() {
 	showVersion := flag.Bool("version", false, "Print agent version and exit")

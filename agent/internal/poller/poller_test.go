@@ -192,4 +192,37 @@ func TestScaleSensorValue(t *testing.T) {
 	if got := ScaleSensorValue(10, 0, 0); got != 10 {
 		t.Fatalf("expected zero divisor/multiplier fallback to 10, got %v", got)
 	}
+	if got := ScaleSensorValueWithFunc(500, 1, 1, "uw_to_dbm"); got != -3.01 {
+		t.Fatalf("expected uw_to_dbm(500) = -3.01, got %v", got)
+	}
+	if got := ScaleSensorValueWithFunc(1, 1, 1, "mw_to_dbm"); got != 0 {
+		t.Fatalf("expected mw_to_dbm(1) = 0, got %v", got)
+	}
+	if got := ScaleSensorValueWithFunc(0, 1, 1, "uw_to_dbm"); got != -40.0 {
+		t.Fatalf("expected uw_to_dbm(0) = -40.0, got %v", got)
+	}
+}
+
+func TestBGPStateTransitionsEmitOfflineEventsWithoutSpam(t *testing.T) {
+	c := NewEdgeCollectorWithWorkers(1*time.Second, 2)
+	dev := DeviceTarget{DeviceMapID: 42, LogicalHostname: "pop-sby-core01", TargetIP: "10.10.0.1"}
+
+	// First seen established -> baseline, no event
+	if evt := c.evaluateBGPTransition(dev, BGPPeerSample{PeerIP: "203.0.113.1", RemoteAS: 64512, State: "established"}, 1000); evt != nil {
+		t.Fatalf("expected nil on baseline established, got %+v", evt)
+	}
+	// Transition established -> active -> critical bgp_peer_down_offline
+	evtDown := c.evaluateBGPTransition(dev, BGPPeerSample{PeerIP: "203.0.113.1", RemoteAS: 64512, State: "active"}, 1300)
+	if evtDown == nil || evtDown.EventType != "bgp_peer_down_offline" || evtDown.Severity != "critical" {
+		t.Fatalf("expected bgp_peer_down_offline, got %+v", evtDown)
+	}
+	// Repeated down poll -> 0 duplicate events
+	if evtDup := c.evaluateBGPTransition(dev, BGPPeerSample{PeerIP: "203.0.113.1", RemoteAS: 64512, State: "idle"}, 1600); evtDup != nil {
+		t.Fatalf("expected 0 duplicate down events, got %+v", evtDup)
+	}
+	// Recovery idle -> established -> info bgp_peer_up_offline
+	evtUp := c.evaluateBGPTransition(dev, BGPPeerSample{PeerIP: "203.0.113.1", RemoteAS: 64512, State: "established"}, 1900)
+	if evtUp == nil || evtUp.EventType != "bgp_peer_up_offline" || evtUp.Severity != "info" {
+		t.Fatalf("expected bgp_peer_up_offline, got %+v", evtUp)
+	}
 }

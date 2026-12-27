@@ -19,6 +19,7 @@ final class ReverseSnmpRelayService
 {
     public function __construct(
         private readonly NativeSnmpCredentialResolver $credentialResolver,
+        private readonly NativeYamlDiscoveryCompiler $yamlCompiler = new NativeYamlDiscoveryCompiler,
     ) {}
 
     public function enqueueForDevice(ProxyDeviceMap $map, string $trigger = 'manual'): ProxyDiscoveryJob
@@ -158,6 +159,17 @@ final class ReverseSnmpRelayService
 
             $resolved = $this->credentialResolver->resolveForDeviceMap($map);
 
+            $knownOs = $map->detected_os;
+            if (($knownOs === null || $knownOs === '') && $map->device_id !== null && Schema::hasTable('devices')) {
+                $nativeOs = DB::table('devices')->where('device_id', $map->device_id)->value('os');
+                if (is_string($nativeOs) && trim($nativeOs) !== '' && strtolower(trim($nativeOs)) !== 'generic') {
+                    $knownOs = trim($nativeOs);
+                }
+            }
+            $walkPlan = is_string($knownOs) && $knownOs !== ''
+                ? $this->yamlCompiler->compileWalkPlan($knownOs)
+                : [];
+
             return [
                 'job_id' => $job->id,
                 'device_map_id' => $map->id,
@@ -169,6 +181,9 @@ final class ReverseSnmpRelayService
                 'credentials' => $resolved['credentials'] === [] ? (object) [] : $resolved['credentials'],
                 'timeout_sec' => 10,
                 'max_interfaces' => 256,
+                'walk_plan' => $walkPlan,
+                'discover_bgp' => true,
+                'discover_neighbors' => true,
             ];
         });
     }
@@ -232,13 +247,45 @@ final class ReverseSnmpRelayService
         $processorsInput = is_array($payload['processors'] ?? null) ? $payload['processors'] : [];
         $mempoolsInput = is_array($payload['mempools'] ?? null) ? $payload['mempools'] : [];
         $sensorsInput = is_array($payload['sensors'] ?? null) ? $payload['sensors'] : [];
+        $bgpPeersInput = is_array($payload['bgp_peers'] ?? null) ? $payload['bgp_peers'] : [];
+        $neighborsInput = is_array($payload['neighbors'] ?? null) ? $payload['neighbors'] : [];
+        $walkResults = is_array($payload['walk_results'] ?? null) ? $payload['walk_results'] : [];
 
-        $detectedOs = $this->cleanString($system['os'] ?? null, 64);
-        $detectedHw = $this->cleanString($system['hardware'] ?? null, 191);
-        $detectedSn = $this->cleanString($system['serial'] ?? null, 191);
         $sysName = $this->cleanString($system['sys_name'] ?? null, 128);
         $sysDescr = $this->cleanString($system['sys_descr'] ?? null, 255);
         $sysObjectId = $this->cleanString($system['sys_object_id'] ?? null, 128);
+
+        $yamlDetectedOs = $this->yamlCompiler->detectOs($sysObjectId, $sysDescr);
+        $detectedOs = $yamlDetectedOs ?? $this->cleanString($system['os'] ?? null, 64);
+        $detectedHw = $this->cleanString($system['hardware'] ?? null, 191);
+        $detectedSn = $this->cleanString($system['serial'] ?? null, 191);
+
+        $previousOs = $map->detected_os;
+        $effectiveOs = $detectedOs ?? $previousOs;
+
+        // Evaluate generic OID walks returned by the Go Agent against LibreNMS Master YAML definitions
+        if ($effectiveOs !== null && $effectiveOs !== '' && $walkResults !== []) {
+            $plan = $this->yamlCompiler->compileWalkPlan($effectiveOs);
+            if ($plan !== []) {
+                $evaluated = $this->yamlCompiler->evaluateGenericWalks($effectiveOs, $plan, $walkResults);
+                foreach ($evaluated['sensors'] as $evalSensor) {
+                    $sensorsInput[] = [
+                        'class' => $evalSensor['class'],
+                        'type' => $evalSensor['type'],
+                        'index' => $evalSensor['index'],
+                        'oid' => $evalSensor['oid'],
+                        'descr' => $evalSensor['descr'],
+                        'value' => $evalSensor['current'],
+                        'divisor' => $evalSensor['divisor'],
+                        'multiplier' => $evalSensor['multiplier'],
+                        'user_func' => $evalSensor['user_func'],
+                    ];
+                }
+                foreach ($evaluated['processors'] as $evalProc) {
+                    $processorsInput[] = $evalProc;
+                }
+            }
+        }
 
         $deviceId = $map->device_id;
 
@@ -256,7 +303,9 @@ final class ReverseSnmpRelayService
             $portsInput,
             $processorsInput,
             $mempoolsInput,
-            $sensorsInput
+            $sensorsInput,
+            $bgpPeersInput,
+            $neighborsInput
         ): array {
             $now = now();
 
@@ -264,11 +313,14 @@ final class ReverseSnmpRelayService
             $processorCount = 0;
             $mempoolCount = 0;
             $sensorCount = 0;
+            $bgpPeerCount = 0;
+            $linkCount = 0;
 
             $profilePorts = [];
             $profileProcessors = [];
             $profileMempools = [];
             $profileSensors = [];
+            $profileBgpPeers = [];
 
             if ($deviceId !== null && Schema::hasTable('devices')) {
                 $devUpdates = array_filter([
@@ -476,6 +528,7 @@ final class ReverseSnmpRelayService
                 $value = is_numeric($sensor['value'] ?? null) ? (float) $sensor['value'] : 0.0;
                 $divisor = is_numeric($sensor['divisor'] ?? null) && (float) $sensor['divisor'] != 0.0 ? (float) $sensor['divisor'] : 1.0;
                 $multiplier = is_numeric($sensor['multiplier'] ?? null) && (float) $sensor['multiplier'] != 0.0 ? (float) $sensor['multiplier'] : 1.0;
+                $userFunc = $this->cleanString($sensor['user_func'] ?? null, 64);
 
                 if ($hasSensorsTable) {
                     $existingSensorId = DB::table('sensors')
@@ -493,6 +546,9 @@ final class ReverseSnmpRelayService
                         'sensor_multiplier' => (int) round($multiplier),
                         'sensor_deleted' => 0,
                     ];
+                    if ($userFunc !== null && Schema::hasColumn('sensors', 'user_func')) {
+                        $sensorPayload['user_func'] = $userFunc;
+                    }
 
                     if ($existingSensorId !== null) {
                         DB::table('sensors')->where('sensor_id', (int) $existingSensorId)->update($sensorPayload);
@@ -504,7 +560,7 @@ final class ReverseSnmpRelayService
                         $sensorPayload['sensor_index'] = $index;
                         $sensorId = (int) DB::table('sensors')->insertGetId($sensorPayload);
                     }
-                    $profileSensors[] = [
+                    $profileSensors[] = array_filter([
                         'sensor_id' => $sensorId,
                         'class' => $class,
                         'type' => $type,
@@ -512,9 +568,10 @@ final class ReverseSnmpRelayService
                         'oid' => $oid,
                         'divisor' => $divisor,
                         'multiplier' => $multiplier,
-                    ];
+                        'user_func' => $userFunc,
+                    ], static fn (mixed $v): bool => $v !== null);
                 } else {
-                    $profileSensors[] = [
+                    $profileSensors[] = array_filter([
                         'sensor_id' => $sensorCount + 1,
                         'class' => $class,
                         'type' => $type,
@@ -522,9 +579,146 @@ final class ReverseSnmpRelayService
                         'oid' => $oid,
                         'divisor' => $divisor,
                         'multiplier' => $multiplier,
-                    ];
+                        'user_func' => $userFunc,
+                    ], static fn (mixed $v): bool => $v !== null);
                 }
                 $sensorCount++;
+            }
+
+            // 5. Upsert BGP Peers (BGP4-MIB -> native `bgpPeers`)
+            $hasBgpTable = $deviceId !== null && Schema::hasTable('bgpPeers');
+            foreach ($bgpPeersInput as $peer) {
+                if (! is_array($peer)) {
+                    continue;
+                }
+                $peerIp = $this->cleanString($peer['peer_ip'] ?? ($peer['remote_addr'] ?? null), 64);
+                if ($peerIp === null) {
+                    continue;
+                }
+                $remoteAs = is_numeric($peer['remote_as'] ?? null) ? max(0, (int) $peer['remote_as']) : 0;
+                $state = $this->cleanString($peer['state'] ?? null, 32) ?? 'idle';
+                $adminStatus = $this->cleanString($peer['admin_status'] ?? null, 32) ?? 'start';
+                $localAddr = $this->cleanString($peer['local_addr'] ?? null, 64) ?? '';
+                $identifier = $this->cleanString($peer['identifier'] ?? null, 64) ?? $peerIp;
+                $descr = $this->cleanString($peer['descr'] ?? null, 191) ?? '';
+                $inUpdates = is_numeric($peer['in_updates'] ?? null) ? max(0, (int) $peer['in_updates']) : 0;
+                $outUpdates = is_numeric($peer['out_updates'] ?? null) ? max(0, (int) $peer['out_updates']) : 0;
+                $inTotal = is_numeric($peer['in_total_messages'] ?? null) ? max(0, (int) $peer['in_total_messages']) : 0;
+                $outTotal = is_numeric($peer['out_total_messages'] ?? null) ? max(0, (int) $peer['out_total_messages']) : 0;
+                $establishedTime = is_numeric($peer['established_time'] ?? null) ? max(0, (int) $peer['established_time']) : 0;
+                $elapsedTime = is_numeric($peer['in_update_elapsed_time'] ?? null) ? max(0, (int) $peer['in_update_elapsed_time']) : 0;
+
+                if ($hasBgpTable) {
+                    $existingPeerId = DB::table('bgpPeers')
+                        ->where('device_id', $deviceId)
+                        ->where('bgpPeerIdentifier', $identifier)
+                        ->value('bgpPeer_id');
+
+                    $bgpPayload = [
+                        'astext' => $remoteAs > 0 ? 'AS'.$remoteAs : '',
+                        'bgpPeerRemoteAs' => $remoteAs,
+                        'bgpPeerState' => $state,
+                        'bgpPeerAdminStatus' => $adminStatus,
+                        'bgpLocalAddr' => $localAddr,
+                        'bgpPeerRemoteAddr' => $peerIp,
+                        'bgpPeerDescr' => $descr,
+                        'bgpPeerInUpdates' => $inUpdates,
+                        'bgpPeerOutUpdates' => $outUpdates,
+                        'bgpPeerInTotalMessages' => $inTotal,
+                        'bgpPeerOutTotalMessages' => $outTotal,
+                        'bgpPeerFsmEstablishedTime' => $establishedTime,
+                        'bgpPeerInUpdateElapsedTime' => $elapsedTime,
+                    ];
+
+                    if ($existingPeerId !== null) {
+                        DB::table('bgpPeers')->where('bgpPeer_id', (int) $existingPeerId)->update($bgpPayload);
+                    } else {
+                        $bgpPayload['device_id'] = $deviceId;
+                        $bgpPayload['bgpPeerIdentifier'] = $identifier;
+                        DB::table('bgpPeers')->insert($bgpPayload);
+                    }
+                }
+
+                $profileBgpPeers[] = [
+                    'peer_ip' => $peerIp,
+                    'identifier' => $identifier,
+                    'remote_as' => $remoteAs,
+                ];
+                $bgpPeerCount++;
+            }
+
+            // 6. Upsert LLDP / CDP Neighbors (strict tenant isolation within same proxy_node_id)
+            $hasLinksTable = $deviceId !== null && Schema::hasTable('links');
+            if ($hasLinksTable && $neighborsInput !== []) {
+                $branchMaps = ProxyDeviceMap::query()
+                    ->where('proxy_node_id', $node->id)
+                    ->whereNotNull('device_id')
+                    ->get(['device_id', 'logical_hostname', 'target_ip']);
+
+                $remoteDeviceLookup = [];
+                foreach ($branchMaps as $bm) {
+                    if ($bm->device_id !== null) {
+                        $remoteDeviceLookup[strtolower($bm->logical_hostname)] = (int) $bm->device_id;
+                        $remoteDeviceLookup[strtolower($bm->target_ip)] = (int) $bm->device_id;
+                    }
+                }
+
+                foreach ($neighborsInput as $nb) {
+                    if (! is_array($nb)) {
+                        continue;
+                    }
+                    $remoteHost = $this->cleanString($nb['remote_hostname'] ?? null, 128);
+                    $remotePort = $this->cleanString($nb['remote_port'] ?? null, 128);
+                    if ($remoteHost === null || $remotePort === null) {
+                        continue;
+                    }
+
+                    $protocol = strtolower($this->cleanString($nb['protocol'] ?? null, 11) ?? 'lldp');
+                    $remotePlatform = $this->cleanString($nb['remote_platform'] ?? null, 256) ?? '';
+                    $remoteVersion = $this->cleanString($nb['remote_version'] ?? null, 256) ?? '';
+                    $localIfIndex = is_numeric($nb['local_if_index'] ?? null) ? (int) $nb['local_if_index'] : 0;
+
+                    $localPortId = null;
+                    if ($localIfIndex > 0 && Schema::hasTable('ports')) {
+                        $foundPort = DB::table('ports')
+                            ->where('device_id', $deviceId)
+                            ->where('ifIndex', $localIfIndex)
+                            ->value('port_id');
+                        $localPortId = $foundPort !== null ? (int) $foundPort : null;
+                    }
+
+                    $shortRemote = strtolower(explode('.', $remoteHost)[0]);
+                    $remoteDeviceId = $remoteDeviceLookup[strtolower($remoteHost)]
+                        ?? $remoteDeviceLookup[$shortRemote]
+                        ?? 0;
+
+                    $existingLinkId = DB::table('links')
+                        ->where('local_device_id', $deviceId)
+                        ->where('local_port_id', $localPortId)
+                        ->where('remote_hostname', $remoteHost)
+                        ->where('remote_port', $remotePort)
+                        ->value('id');
+
+                    $linkPayload = [
+                        'local_port_id' => $localPortId,
+                        'local_device_id' => $deviceId,
+                        'remote_port_id' => null,
+                        'active' => 1,
+                        'protocol' => $protocol,
+                        'remote_hostname' => $remoteHost,
+                        'remote_device_id' => $remoteDeviceId,
+                        'remote_port' => $remotePort,
+                        'remote_platform' => $remotePlatform,
+                        'remote_version' => $remoteVersion,
+                    ];
+
+                    if ($existingLinkId !== null) {
+                        DB::table('links')->where('id', (int) $existingLinkId)->update($linkPayload);
+                    } else {
+                        DB::table('links')->insert($linkPayload);
+                    }
+                    $linkCount++;
+                }
             }
 
             // Persist discovered entities into snmp_profile when device has no native row
@@ -534,6 +728,7 @@ final class ReverseSnmpRelayService
                 $profile['processors'] = $profileProcessors;
                 $profile['mempools'] = $profileMempools;
                 $profile['sensors'] = $profileSensors;
+                $profile['bgp_peers'] = $profileBgpPeers;
             }
 
             $map->forceFill([
@@ -550,6 +745,8 @@ final class ReverseSnmpRelayService
                 'processors' => $processorCount,
                 'mempools' => $mempoolCount,
                 'sensors' => $sensorCount,
+                'bgp_peers' => $bgpPeerCount,
+                'links' => $linkCount,
             ];
 
             $job->forceFill([
@@ -564,18 +761,33 @@ final class ReverseSnmpRelayService
             $this->logEvent(
                 $deviceId,
                 sprintf(
-                    'Proxy discovery completed via %s: %d ports, %d CPUs, %d mempools, %d sensors',
+                    'Proxy discovery completed via %s: %d ports, %d CPUs, %d mempools, %d sensors, %d BGP peers, %d links',
                     $node->site_code,
                     $portCount,
                     $processorCount,
                     $mempoolCount,
                     $sensorCount,
+                    $bgpPeerCount,
+                    $linkCount,
                 ),
                 1
             );
 
             return $summaryData;
         });
+
+        // Auto-schedule one follow-up vendor YAML discovery pass when OS was newly detected
+        // and no vendor walk_results were collected during the initial probe pass.
+        if (
+            ($previousOs === null || $previousOs === '' || strtolower($previousOs) === 'generic')
+            && $effectiveOs !== null
+            && $effectiveOs !== ''
+            && $walkResults === []
+            && $job->trigger_source !== 'yaml_followup'
+            && $this->yamlCompiler->compileWalkPlan($effectiveOs) !== []
+        ) {
+            $this->enqueueForDevice($map, 'yaml_followup');
+        }
 
         $node->refresh();
 
