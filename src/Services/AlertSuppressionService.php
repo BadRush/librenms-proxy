@@ -219,7 +219,7 @@ final class AlertSuppressionService
                 $message,
                 'proxy',
                 $nativeSev,
-                Carbon::createFromTimestamp($occurredAt),
+                Carbon::createFromTimestamp($occurredAt, (string) (config('app.timezone') ?: date_default_timezone_get())),
             );
 
             $inserted++;

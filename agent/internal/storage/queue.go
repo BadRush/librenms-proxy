@@ -85,7 +85,8 @@ func (q *Queue) migrate() error {
 		manifest_json TEXT NOT NULL DEFAULT '',
 		pruned_from_seq INTEGER NOT NULL DEFAULT 0,
 		pruned_to_seq INTEGER NOT NULL DEFAULT 0,
-		pruned_count INTEGER NOT NULL DEFAULT 0
+		pruned_count INTEGER NOT NULL DEFAULT 0,
+		last_poll_epoch INTEGER NOT NULL DEFAULT 0
 	);
 
 	CREATE TABLE IF NOT EXISTS queued_batches (
@@ -120,6 +121,7 @@ func (q *Queue) migrate() error {
 		`ALTER TABLE proxy_state ADD COLUMN pruned_from_seq INTEGER NOT NULL DEFAULT 0`,
 		`ALTER TABLE proxy_state ADD COLUMN pruned_to_seq INTEGER NOT NULL DEFAULT 0`,
 		`ALTER TABLE proxy_state ADD COLUMN pruned_count INTEGER NOT NULL DEFAULT 0`,
+		`ALTER TABLE proxy_state ADD COLUMN last_poll_epoch INTEGER NOT NULL DEFAULT 0`,
 	} {
 		_, _ = q.db.Exec(alter)
 	}
@@ -149,6 +151,15 @@ func (q *Queue) ChainGeneration(ctx context.Context) (uint64, error) {
 		return 1, nil
 	}
 	return gen, nil
+}
+
+// LastPollEpoch returns the Unix timestamp of the most recently enqueued local poll cycle (0 if none).
+func (q *Queue) LastPollEpoch(ctx context.Context) (int64, error) {
+	var epoch int64
+	if err := q.db.QueryRowContext(ctx, `SELECT last_poll_epoch FROM proxy_state WHERE id = 1`).Scan(&epoch); err != nil {
+		return 0, err
+	}
+	return epoch, nil
 }
 
 // ResetChain resets the local sequence and hash anchor for a new chain_generation (e.g. after Central Re-sync).
@@ -229,7 +240,7 @@ func (q *Queue) Enqueue(ctx context.Context, collectedAt int64, rawPayload []byt
 		return nil, fmt.Errorf("insert queued batch: %w", err)
 	}
 
-	_, err = tx.ExecContext(ctx, `UPDATE proxy_state SET last_seq = ?, last_chain_hash = ? WHERE id = 1`, nextSeq, chainHash)
+	_, err = tx.ExecContext(ctx, `UPDATE proxy_state SET last_seq = ?, last_chain_hash = ?, last_poll_epoch = ? WHERE id = 1`, nextSeq, chainHash, collectedAt)
 	if err != nil {
 		return nil, fmt.Errorf("update proxy_state: %w", err)
 	}

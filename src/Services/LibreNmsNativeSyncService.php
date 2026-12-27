@@ -68,10 +68,21 @@ final class LibreNmsNativeSyncService
         $hasStatusColumn = $hasDevicesTable && Schema::hasColumn('devices', 'status');
         $hasStatusReasonColumn = $hasDevicesTable && Schema::hasColumn('devices', 'status_reason');
         $hasPortsTable = Schema::hasTable('ports');
+        $hasPortInPrev = $hasPortsTable && Schema::hasColumn('ports', 'ifInOctets_prev');
+        $hasPortOutPrev = $hasPortsTable && Schema::hasColumn('ports', 'ifOutOctets_prev');
+        $hasPortInDelta = $hasPortsTable && Schema::hasColumn('ports', 'ifInOctets_delta');
+        $hasPortOutDelta = $hasPortsTable && Schema::hasColumn('ports', 'ifOutOctets_delta');
+        $hasPortInRate = $hasPortsTable && Schema::hasColumn('ports', 'ifInOctets_rate');
+        $hasPortOutRate = $hasPortsTable && Schema::hasColumn('ports', 'ifOutOctets_rate');
+        $hasPortPollPrev = $hasPortsTable && Schema::hasColumn('ports', 'poll_prev');
+        $hasPortPollPeriod = $hasPortsTable && Schema::hasColumn('ports', 'poll_period');
+        $needsPortRateRead = $hasPortInPrev || $hasPortOutPrev || $hasPortInDelta || $hasPortOutDelta || $hasPortInRate || $hasPortOutRate || $hasPortPollPrev || $hasPortPollPeriod;
         $hasProcessorsTable = Schema::hasTable('processors');
         $hasMempoolsTable = Schema::hasTable('mempools');
         $hasSensorsTable = Schema::hasTable('sensors');
+        $hasSensorPrevColumn = $hasSensorsTable && Schema::hasColumn('sensors', 'sensor_prev');
         $hasBgpPeersTable = Schema::hasTable('bgpPeers');
+        $appTimezone = (string) (config('app.timezone') ?: date_default_timezone_get());
 
         foreach ($samples as $sample) {
             $logicalHost = (string) ($sample['logical_hostname'] ?? '');
@@ -138,7 +149,7 @@ final class LibreNmsNativeSyncService
                     $deviceUpdates['status_reason'] = $icmpStatus > 0 ? '' : 'icmp';
                 }
                 if ($hasLastPingColumn) {
-                    $deviceUpdates['last_ping'] = Carbon::createFromTimestamp($ts)->toDateTimeString();
+                    $deviceUpdates['last_ping'] = Carbon::createFromTimestamp($ts, $appTimezone)->toDateTimeString();
                 }
             }
 
@@ -198,11 +209,57 @@ final class LibreNmsNativeSyncService
                     $applied += $res['applied'];
 
                     if ($hasPortsTable && $deviceId !== null) {
+                        $inOctets = (int) $port['in_octets'];
+                        $outOctets = (int) $port['out_octets'];
                         $portDbUpdates = [
-                            'ifInOctets' => (int) $port['in_octets'],
-                            'ifOutOctets' => (int) $port['out_octets'],
+                            'ifInOctets' => $inOctets,
+                            'ifOutOctets' => $outOctets,
                             'poll_time' => $ts,
                         ];
+
+                        if ($needsPortRateRead) {
+                            $existingPort = DB::table('ports')
+                                ->where('port_id', $portId)
+                                ->where('device_id', $deviceId)
+                                ->first(['ifInOctets', 'ifOutOctets', 'poll_time']);
+
+                            if ($existingPort !== null) {
+                                $prevIn = (int) ($existingPort->ifInOctets ?? 0);
+                                $prevOut = (int) ($existingPort->ifOutOctets ?? 0);
+                                $prevPoll = (int) ($existingPort->poll_time ?? 0);
+                                $period = ($prevPoll > 0 && $ts > $prevPoll) ? ($ts - $prevPoll) : 0;
+
+                                if ($hasPortInPrev) {
+                                    $portDbUpdates['ifInOctets_prev'] = $prevIn;
+                                }
+                                if ($hasPortOutPrev) {
+                                    $portDbUpdates['ifOutOctets_prev'] = $prevOut;
+                                }
+                                if ($hasPortPollPrev && $prevPoll > 0) {
+                                    $portDbUpdates['poll_prev'] = $prevPoll;
+                                }
+                                if ($period > 0) {
+                                    $inDelta = $inOctets >= $prevIn ? ($inOctets - $prevIn) : 0;
+                                    $outDelta = $outOctets >= $prevOut ? ($outOctets - $prevOut) : 0;
+                                    if ($hasPortPollPeriod) {
+                                        $portDbUpdates['poll_period'] = $period;
+                                    }
+                                    if ($hasPortInDelta) {
+                                        $portDbUpdates['ifInOctets_delta'] = $inDelta;
+                                    }
+                                    if ($hasPortOutDelta) {
+                                        $portDbUpdates['ifOutOctets_delta'] = $outDelta;
+                                    }
+                                    if ($hasPortInRate) {
+                                        $portDbUpdates['ifInOctets_rate'] = (int) round($inDelta / $period);
+                                    }
+                                    if ($hasPortOutRate) {
+                                        $portDbUpdates['ifOutOctets_rate'] = (int) round($outDelta / $period);
+                                    }
+                                }
+                            }
+                        }
+
                         if (isset($port['oper_status'])) {
                             $portDbUpdates['ifOperStatus'] = (int) $port['oper_status'] === 1 ? 'up' : 'down';
                         }
@@ -306,10 +363,20 @@ final class LibreNmsNativeSyncService
                     $applied += $res['applied'];
 
                     if ($hasSensorsTable && $deviceId !== null && isset($sensor['sensor_id'])) {
+                        $sensorUpdates = ['sensor_current' => $value];
+                        if ($hasSensorPrevColumn) {
+                            $prevCurrent = DB::table('sensors')
+                                ->where('sensor_id', (int) $sensor['sensor_id'])
+                                ->where('device_id', $deviceId)
+                                ->value('sensor_current');
+                            if ($prevCurrent !== null && is_numeric($prevCurrent)) {
+                                $sensorUpdates['sensor_prev'] = (float) $prevCurrent;
+                            }
+                        }
                         DB::table('sensors')
                             ->where('sensor_id', (int) $sensor['sensor_id'])
                             ->where('device_id', $deviceId)
-                            ->update(['sensor_current' => $value]);
+                            ->update($sensorUpdates);
                     }
                 }
             }
@@ -389,7 +456,7 @@ final class LibreNmsNativeSyncService
                         }
                     }
                 }
-                $deviceUpdates['last_polled'] = Carbon::createFromTimestamp($ts)->toDateTimeString();
+                $deviceUpdates['last_polled'] = Carbon::createFromTimestamp($ts, $appTimezone)->toDateTimeString();
                 DB::table('devices')->where('device_id', $deviceId)->update($deviceUpdates);
             }
         }

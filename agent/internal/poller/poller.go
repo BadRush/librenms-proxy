@@ -412,7 +412,7 @@ func (c *EdgeCollector) logLocalPingError(err error) {
 	c.mu.Unlock()
 
 	if shouldLog {
-		log.Printf("WARNING: local ICMP ping unavailable (%v) — falling back to SNMP polling; fix Docker with `sysctls: net.ipv4.ping_group_range: \"0 2147483647\"` or systemd with `AmbientCapabilities=CAP_NET_RAW`", err)
+		log.Printf("WARNING: local ICMP ping unavailable (%v) — falling back to SNMP polling; fix Docker with `sysctls: net.ipv4.ping_group_range: \"0 65534\"` or systemd with `AmbientCapabilities=CAP_NET_RAW`", err)
 	}
 }
 

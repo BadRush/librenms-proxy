@@ -12,7 +12,7 @@ services:
     # Allow non-root uid=10001 (proxyagent) to execute unprivileged ICMP ping under no-new-privileges.
     # Remove `sysctls` if you switch `LIBRENMS_PROXY_NETWORK_MODE` to `host`.
     sysctls:
-      net.ipv4.ping_group_range: "0 2147483647"
+      net.ipv4.ping_group_range: "0 65534"
     read_only: true
     security_opt:
       - no-new-privileges:true

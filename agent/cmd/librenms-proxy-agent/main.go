@@ -95,7 +95,7 @@ func main() {
 
 	log.Printf("librenms-proxy-agent v%s started (uuid=%s, db=%s)", agentVersion, *proxyUUID, *dbPath)
 	if icmpErr := poller.CheckICMPCapability(ctx); icmpErr != nil {
-		log.Printf("WARNING: startup ICMP self-check failed (%v) — Docker requires `sysctls: net.ipv4.ping_group_range: \"0 2147483647\"`; systemd requires `AmbientCapabilities=CAP_NET_RAW`", icmpErr)
+		log.Printf("WARNING: startup ICMP self-check failed (%v) — Docker requires `sysctls: net.ipv4.ping_group_range: \"0 65534\"`; systemd requires `AmbientCapabilities=CAP_NET_RAW`", icmpErr)
 	}
 
 	// Immediate initial check-in (non-fatal if starting offline)
@@ -160,8 +160,54 @@ func main() {
 		}
 	}
 
+	runPollCycle := func() {
+		if manifest == nil || len(manifest.Devices) == 0 {
+			return
+		}
+		now := time.Now().Unix()
+		batchPayload, err := collector.PollAll(ctx, *manifest, now)
+		if err != nil {
+			log.Printf("local poll error: %v", err)
+			return
+		}
+		raw, err := json.Marshal(batchPayload)
+		if err != nil {
+			log.Printf("marshal payload error: %v", err)
+			return
+		}
+		queued, err := q.Enqueue(ctx, now, raw)
+		if err != nil {
+			log.Printf("local WAL enqueue error: %v", err)
+			return
+		}
+		stats.PollCycles.Add(1)
+		log.Printf("buffered local poll seq=%d (%d devices)", queued.Seq, len(batchPayload.Samples))
+
+		if replayed, dErr := client.DrainFIFO(ctx, 50); dErr != nil {
+			stats.WANErrors.Add(1)
+			log.Printf("central unreachable; cycle seq=%d safely stored locally (%v)", queued.Seq, dErr)
+		} else if replayed > 0 {
+			stats.SyncedCycles.Add(uint64(replayed))
+			stats.LastSyncEpoch.Store(time.Now().Unix())
+			log.Printf("synced %d cycles to Central (latest seq=%d)", replayed, queued.Seq)
+		}
+	}
+
 	// Run one discovery check on startup if online & queue empty
 	runDiscoveryPass()
+
+	// Fast initial poll on startup (guarded by 60s SQLite cooldown to avoid rapid restart-loop spam)
+	if manifest != nil && len(manifest.Devices) > 0 {
+		const startupPollCooldownSec = 60
+		lastPoll, lpErr := q.LastPollEpoch(ctx)
+		elapsed := time.Now().Unix() - lastPoll
+		if lpErr != nil || lastPoll == 0 || elapsed >= startupPollCooldownSec {
+			runPollCycle()
+			pollTicker.Reset(pollInterval)
+		} else {
+			log.Printf("deferring initial startup poll (last poll %ds ago < %ds cooldown)", elapsed, startupPollCooldownSec)
+		}
+	}
 
 	for {
 		select {
@@ -215,36 +261,7 @@ func main() {
 			}
 
 		case <-pollTicker.C:
-			if manifest == nil || len(manifest.Devices) == 0 {
-				continue
-			}
-			now := time.Now().Unix()
-			batchPayload, err := collector.PollAll(ctx, *manifest, now)
-			if err != nil {
-				log.Printf("local poll error: %v", err)
-				continue
-			}
-			raw, err := json.Marshal(batchPayload)
-			if err != nil {
-				log.Printf("marshal payload error: %v", err)
-				continue
-			}
-			queued, err := q.Enqueue(ctx, now, raw)
-			if err != nil {
-				log.Printf("local WAL enqueue error: %v", err)
-				continue
-			}
-			stats.PollCycles.Add(1)
-			log.Printf("buffered local poll seq=%d (%d devices)", queued.Seq, len(batchPayload.Samples))
-
-			if replayed, dErr := client.DrainFIFO(ctx, 50); dErr != nil {
-				stats.WANErrors.Add(1)
-				log.Printf("central unreachable; cycle seq=%d safely stored locally (%v)", queued.Seq, dErr)
-			} else if replayed > 0 {
-				stats.SyncedCycles.Add(uint64(replayed))
-				stats.LastSyncEpoch.Store(time.Now().Unix())
-				log.Printf("synced %d cycles to Central (latest seq=%d)", replayed, queued.Seq)
-			}
+			runPollCycle()
 		}
 	}
 }

@@ -65,7 +65,7 @@ final class ProxyInstallerTest extends TestCase
         $create->assertSee('Copy Script', false);
         $create->assertSee('https://nms.isp.local/api/proxy/v1/install.sh', false);
         $create->assertSee('cat > compose.yaml');
-        $create->assertSee('net.ipv4.ping_group_range: "0 2147483647"', false);
+        $create->assertSee('net.ipv4.ping_group_range: "0 65534"', false);
         $create->assertSee('docker compose up -d', false);
     }
 }

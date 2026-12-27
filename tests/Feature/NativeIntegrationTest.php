@@ -50,10 +50,18 @@ final class NativeIntegrationTest extends TestCase
             $table->integer('disabled')->default(0);
             $table->string('ifOperStatus')->nullable();
             $table->unsignedBigInteger('ifInOctets')->default(0);
+            $table->unsignedBigInteger('ifInOctets_prev')->default(0);
+            $table->unsignedBigInteger('ifInOctets_delta')->default(0);
+            $table->unsignedBigInteger('ifInOctets_rate')->default(0);
             $table->unsignedBigInteger('ifOutOctets')->default(0);
+            $table->unsignedBigInteger('ifOutOctets_prev')->default(0);
+            $table->unsignedBigInteger('ifOutOctets_delta')->default(0);
+            $table->unsignedBigInteger('ifOutOctets_rate')->default(0);
             $table->unsignedBigInteger('ifInErrors')->default(0);
             $table->unsignedBigInteger('ifOutErrors')->default(0);
             $table->unsignedBigInteger('poll_time')->nullable();
+            $table->unsignedBigInteger('poll_prev')->nullable();
+            $table->unsignedBigInteger('poll_period')->nullable();
         });
 
         Schema::create('processors', function (Blueprint $table): void {
@@ -89,6 +97,7 @@ final class NativeIntegrationTest extends TestCase
             $table->float('sensor_divisor')->default(1);
             $table->float('sensor_multiplier')->default(1);
             $table->float('sensor_current')->default(0);
+            $table->float('sensor_prev')->nullable();
         });
 
         Schema::create('alert_schedule', function (Blueprint $table): void {
@@ -398,5 +407,97 @@ final class NativeIntegrationTest extends TestCase
         self::assertSame(1, (int) $deviceRow->status);
         self::assertSame('', (string) $deviceRow->status_reason);
         self::assertSame(1748664, (int) $deviceRow->uptime);
+    }
+
+    public function test_syncs_app_timezone_timestamps_port_rates_and_sensor_prev(): void
+    {
+        $this->createSimulatedLibreNmsTables();
+        config()->set('app.timezone', 'Asia/Jakarta');
+
+        $node = ProxyNode::query()->create([
+            'proxy_uuid' => (string) Str::uuid(),
+            'name' => 'WIB Edge Proxy',
+            'site_code' => 'br-wib-01',
+            'tier' => 'micro',
+            'token_hash' => hash('sha256', 'tok-wib-1'),
+            'signing_secret' => 'sec-wib-1',
+            'status' => 'online',
+        ]);
+
+        $deviceId = DB::table('devices')->insertGetId([
+            'hostname' => 'br-wib-rtr01',
+            'status' => 1,
+            'status_reason' => '',
+            'poller_group' => 1,
+        ]);
+
+        $t1 = 1798389000; // 2026-12-27 16:30:00 UTC = 2026-12-27 23:30:00 WIB
+        $t2 = $t1 + 300;  // 2026-12-27 16:35:00 UTC = 2026-12-27 23:35:00 WIB
+
+        $portId = DB::table('ports')->insertGetId([
+            'device_id' => $deviceId,
+            'ifIndex' => 1,
+            'ifInOctets' => 1000000,
+            'ifOutOctets' => 2000000,
+            'poll_time' => $t1,
+        ]);
+
+        $sensorId = DB::table('sensors')->insertGetId([
+            'device_id' => $deviceId,
+            'sensor_class' => 'temperature',
+            'sensor_type' => 'routeros',
+            'sensor_index' => '1',
+            'sensor_oid' => '.1.3.6.1.4.1.14988.1.1.3.10.0',
+            'sensor_current' => 42.5,
+        ]);
+
+        ProxyDeviceMap::query()->create([
+            'proxy_node_id' => $node->id,
+            'device_id' => $deviceId,
+            'logical_hostname' => 'br-wib-rtr01',
+            'target_ip' => '198.51.100.20',
+            'enabled' => true,
+        ]);
+
+        $sync = app(LibreNmsNativeSyncService::class);
+        $sync->applyBatch($node, [[
+            'logical_hostname' => 'br-wib-rtr01',
+            'ts' => $t2,
+            'icmp' => ['status' => 1, 'rtt_avg_ms' => 1.2],
+            'ports' => [[
+                'port_id' => $portId,
+                'in_octets' => 1000000 + (300 * 12500),  // 12,500 B/s = 100 kbps
+                'out_octets' => 2000000 + (300 * 25000), // 25,000 B/s = 200 kbps
+                'oper_status' => 1,
+            ]],
+            'sensors' => [[
+                'sensor_id' => $sensorId,
+                'class' => 'temperature',
+                'type' => 'routeros',
+                'index' => '1',
+                'value' => 44.0,
+            ]],
+        ]]);
+
+        $device = DB::table('devices')->where('device_id', $deviceId)->first();
+        self::assertNotNull($device);
+        self::assertSame('2026-12-27 23:35:00', (string) $device->last_polled);
+        self::assertSame('2026-12-27 23:35:00', (string) $device->last_ping);
+
+        $port = DB::table('ports')->where('port_id', $portId)->first();
+        self::assertNotNull($port);
+        self::assertSame(1000000, (int) $port->ifInOctets_prev);
+        self::assertSame(2000000, (int) $port->ifOutOctets_prev);
+        self::assertSame(3750000, (int) $port->ifInOctets_delta);
+        self::assertSame(7500000, (int) $port->ifOutOctets_delta);
+        self::assertSame(12500, (int) $port->ifInOctets_rate);
+        self::assertSame(25000, (int) $port->ifOutOctets_rate);
+        self::assertSame($t1, (int) $port->poll_prev);
+        self::assertSame(300, (int) $port->poll_period);
+
+        $sensor = DB::table('sensors')->where('sensor_id', $sensorId)->first();
+        self::assertNotNull($sensor);
+        self::assertSame(44.0, (float) $sensor->sensor_current);
+        self::assertSame(42.5, (float) $sensor->sensor_prev);
     }
 }

@@ -66,6 +66,10 @@ func TestSQLiteWALQueueFIFOPersistenceAndChainIntegrity(t *testing.T) {
 	if len(items) != 5 {
 		t.Fatalf("expected 5 persisted batches, got %d", len(items))
 	}
+	lastEpoch, err := q2.LastPollEpoch(ctx)
+	if err != nil || lastEpoch != items[len(items)-1].CollectedAt {
+		t.Fatalf("expected LastPollEpoch=%d across reopen, got %d (err=%v)", items[len(items)-1].CollectedAt, lastEpoch, err)
+	}
 	for i, item := range items {
 		if item.Seq != uint64(i+1) {
 			t.Fatalf("expected strict FIFO seq %d, got %d", i+1, item.Seq)
