@@ -10,3 +10,9 @@
 !.env.example
 docker/.env.e2e
 *.log
+
+# Keep internal/non-public planning or proposal documents out of the open-source repo
+*.prd
+*PROPOSAL*
+*_VP.md
+docs/IMPLEMENTATION_PLAN.md

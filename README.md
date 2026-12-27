@@ -3,11 +3,14 @@
 **Lightweight HA Store-and-Forward Proxy Plugin & Agent for LibreNMS 26.x+**  
 Menghadirkan kapabilitas *offline buffering*, *outbound reverse SNMP discovery*, & *zero-gap chronological replay* setara **Zabbix Proxy** yang 100% dikontrol dari UI **LibreNMS Central**, ringan untuk **Branch Besar (VM)** maupun **Branch Mikro (`< 2 GB RAM` / ARM64 / Container)**.
 
-## Paket Dokumen Perencanaan & Operasional
-- **Blueprint Arsitektur & WBS/Timeline:** [docs/ARCHITECTURE_AND_BREAKDOWN.md](./docs/ARCHITECTURE_AND_BREAKDOWN.md)
+## Dokumentasi Teknis & Operasional
+- **Arsitektur & Sizing:** [docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md)
 - **API & Wire Protocol Contract (v1):** [docs/API_CONTRACT.md](./docs/API_CONTRACT.md)
 - **Architecture Decision Records (ADR):** [docs/ADR.md](./docs/ADR.md)
+- **Roadmap (`v0.5.0`–`v1.0.0`):** [docs/ROADMAP_V05_V10_BREAKDOWN.md](./docs/ROADMAP_V05_V10_BREAKDOWN.md)
 - **Operations, Deployment, & Pilot Runbook:** [docs/OPERATIONS_AND_PILOT_RUNBOOK.md](./docs/OPERATIONS_AND_PILOT_RUNBOOK.md)
+- **Security & Burst Load Test Report:** [docs/SECURITY_AND_LOADTEST_REPORT.md](./docs/SECURITY_AND_LOADTEST_REPORT.md)
+- **Production Rollout Checklist:** [docs/PRODUCTION_ROLLOUT_CHECKLIST.md](./docs/PRODUCTION_ROLLOUT_CHECKLIST.md)
 
 ## Arsitektur Komponen
 1. **Central LibreNMS v2 Plugin (`badrush/librenms-proxy` — PHP 8.4+ / Laravel 12/13):**

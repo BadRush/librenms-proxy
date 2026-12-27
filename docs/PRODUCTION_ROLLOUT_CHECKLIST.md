@@ -97,9 +97,9 @@ php artisan librenms-proxy:health
 
 ---
 
-## 5. Final Sign-Off (Fase 4)
+## 5. Post-Rollout Verification Checklist
 
-| Role | Nama | Tanggal | Status |
-| :--- | :--- | :--- | :--- |
-| **Network Engineering / NOC Lead** | | | `[ ] Approved` |
-| **Systems / Infra Lead** | | | `[ ] Approved` |
+- [ ] All branch proxies report `ONLINE`, `Time Sync = Synced`, and `Pending Sync = 0` on normal WAN operation.
+- [ ] Nightly `daily.sh` completed without removing `badrush/librenms-proxy` from `composer.plugins.json`.
+- [ ] `php artisan librenms-proxy:health` reports `HEALTHY` and `./validate.php` reports zero errors.
+- [ ] One controlled WAN-disconnect test verified native `alert_schedule` suppression and zero-gap RRD replay upon recovery.
