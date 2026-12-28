@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
   "label": "Go Deps",
-  "message": "2 outdated",
-  "color": "yellow",
+  "message": "up to date",
+  "color": "brightgreen",
   "cacheSeconds": 3600
 }
