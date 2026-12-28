@@ -11,7 +11,14 @@
             $proxyOfflineCount = 0;
         }
     @endphp
-    <li>
+    <style>
+        .navbar-nav > li.lnp-topbar-item > a:focus,
+        .navbar-nav > li.lnp-topbar-item > a:active {
+            outline: 0;
+            box-shadow: none;
+        }
+    </style>
+    <li class="lnp-topbar-item">
         <a href="{{ route('librenms-proxy.dashboard') }}">
             <i class="fa fa-sitemap fa-fw fa-lg fa-nav-icons" aria-hidden="true"></i>
             <span class="tw:md:hidden tw:lg:inline-block">Proxies</span>

@@ -68,11 +68,64 @@ final class ProxyUiController
             ->limit(30)
             ->get();
 
-        $recentBatches = ProxyIngestBatch::query()
+        $latestBatchIds = ProxyIngestBatch::query()
+            ->selectRaw('MAX(id) as max_id')
+            ->groupBy('proxy_node_id')
+            ->pluck('max_id')
+            ->map(static fn (mixed $id): int => (int) $id)
+            ->all();
+
+        $latestBatchesByNode = $latestBatchIds !== []
+            ? ProxyIngestBatch::query()->whereIn('id', $latestBatchIds)->get()->keyBy('proxy_node_id')
+            : collect();
+
+        /** @var array<int, int> $cycles24hByNode */
+        $cycles24hByNode = ProxyIngestBatch::query()
+            ->where('received_at', '>=', now()->subDay())
+            ->selectRaw('proxy_node_id, COUNT(*) as cnt')
+            ->groupBy('proxy_node_id')
+            ->pluck('cnt', 'proxy_node_id')
+            ->map(static fn (mixed $cnt): int => (int) $cnt)
+            ->all();
+
+        $syncSummaries = [];
+        foreach ($nodes as $n) {
+            /** @var ProxyIngestBatch|null $latest */
+            $latest = $latestBatchesByNode->get($n->id);
+            $syncSummaries[] = [
+                'site_code' => $n->site_code,
+                'name' => $n->name,
+                'last_collected_at' => $latest?->collected_at,
+                'sample_count' => $latest !== null ? (int) $latest->sample_count : (int) ($n->device_maps_count ?? 0),
+                'cycles_24h' => $cycles24hByNode[$n->id] ?? 0,
+                'status' => $latest !== null ? $latest->status : 'idle',
+            ];
+        }
+
+        $problemBatches = ProxyIngestBatch::query()
             ->with('proxyNode')
+            ->whereIn('status', [
+                ProxyIngestBatch::STATUS_QUEUED,
+                ProxyIngestBatch::STATUS_FAILED,
+                ProxyIngestBatch::STATUS_REJECTED,
+            ])
             ->orderByDesc('received_at')
-            ->limit(25)
+            ->limit(10)
             ->get();
+
+        $resolvedRrdDir = config('librenms-proxy.rrd_dir');
+        if (! is_string($resolvedRrdDir) || trim($resolvedRrdDir) === '') {
+            $nativeConfigClass = 'App\\Facades\\LibrenmsConfig';
+            if (class_exists($nativeConfigClass)) {
+                $detected = $nativeConfigClass::get('rrd_dir');
+                if (is_string($detected) && trim($detected) !== '') {
+                    $resolvedRrdDir = $detected;
+                }
+            }
+        }
+        $rrdDir = is_string($resolvedRrdDir) && trim($resolvedRrdDir) !== ''
+            ? $resolvedRrdDir
+            : '/opt/librenms/rrd';
 
         $recentScans = Schema::hasTable('proxy_subnet_scans')
             ? ProxySubnetScan::query()
@@ -120,7 +173,8 @@ final class ProxyUiController
             'ipCounts' => $ipCounts,
             'credSources' => $credSources,
             'recentEvents' => $recentEvents,
-            'recentBatches' => $recentBatches,
+            'syncSummaries' => $syncSummaries,
+            'problemBatches' => $problemBatches,
             'stats' => $stats,
             'driftWarnSeconds' => $driftThreshold,
             'driftRejectSeconds' => (int) config('librenms-proxy.clock_skew_reject_seconds', 60),
@@ -128,7 +182,7 @@ final class ProxyUiController
             'defaultRetentionDays' => (int) config('librenms-proxy.default_retention_days', 14),
             'defaultMaxDiskMb' => (int) config('librenms-proxy.default_max_disk_mb', 2048),
             'apiRateLimit' => (int) config('librenms-proxy.api_rate_limit_per_minute', 120),
-            'rrdDir' => (string) config('librenms-proxy.rrd_dir', '/opt/librenms/rrd'),
+            'rrdDir' => $rrdDir,
             'rrdcachedAddress' => (string) (config('librenms-proxy.rrdcached_address') ?: 'direct rrdtool'),
             'autoPollerGroup' => (bool) config('librenms-proxy.auto_poller_group', true),
             'autoAlertSchedule' => (bool) config('librenms-proxy.auto_alert_schedule', true),

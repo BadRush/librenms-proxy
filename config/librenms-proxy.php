@@ -29,7 +29,7 @@ return [
     | Operational History Retention (Days — Scheduled Daily Pruning)
     |--------------------------------------------------------------------------
     */
-    'batch_history_retention_days' => (int) env('LIBRENMS_PROXY_BATCH_RETENTION_DAYS', 30),
+    'batch_history_retention_days' => (int) env('LIBRENMS_PROXY_BATCH_RETENTION_DAYS', 7),
     'event_history_retention_days' => (int) env('LIBRENMS_PROXY_EVENT_RETENTION_DAYS', 90),
     'discovery_history_retention_days' => (int) env('LIBRENMS_PROXY_DISCOVERY_RETENTION_DAYS', 30),
 
@@ -90,7 +90,7 @@ return [
     */
     'agent_binary_dir' => env('LIBRENMS_PROXY_AGENT_BINARY_DIR'),
     'agent_docker_image' => env('LIBRENMS_PROXY_AGENT_IMAGE', 'ghcr.io/badrush/librenms-proxy-agent:latest'),
-    'recommended_agent_version' => env('LIBRENMS_PROXY_RECOMMENDED_AGENT_VERSION', '0.9.0'),
+    'recommended_agent_version' => env('LIBRENMS_PROXY_RECOMMENDED_AGENT_VERSION', '0.9.1'),
     // Opt-in remote self-update target announced on /heartbeat (empty = disabled)
     'auto_update_target_version' => env('LIBRENMS_PROXY_AUTO_UPDATE_TARGET_VERSION', ''),
     'auto_update_target_sha256' => env('LIBRENMS_PROXY_AUTO_UPDATE_TARGET_SHA256', ''),

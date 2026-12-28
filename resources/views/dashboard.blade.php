@@ -3,7 +3,33 @@
 @section('title', 'Proxies')
 
 @section('content')
-<div class="container-fluid" style="padding: 15px 20px;">
+<style>
+    #librenms-proxy-root code {
+        color: inherit;
+        background-color: rgba(128, 128, 128, 0.16);
+        border: 1px solid rgba(128, 128, 128, 0.24);
+        padding: 1px 6px;
+        border-radius: 3px;
+        font-size: 90%;
+    }
+    #librenms-proxy-root .lnp-safety-box {
+        background-color: rgba(128, 128, 128, 0.09);
+        border: 1px solid rgba(128, 128, 128, 0.25);
+        border-radius: 3px;
+        padding: 8px 10px;
+        font-size: 12px;
+    }
+    .dark #librenms-proxy-root .form-control {
+        background-color: #1f2327;
+        color: #e5e9ef;
+        border-color: #464e57;
+    }
+    .dark #librenms-proxy-root .form-control[readonly] {
+        background-color: #262b30;
+        color: #a9b2bc;
+    }
+</style>
+<div id="librenms-proxy-root" class="container-fluid" style="padding: 15px 20px;">
 
     @if ($errors->any())
         <div class="alert alert-danger" style="margin-bottom: 14px;">
@@ -513,6 +539,10 @@ LIBRENMS_PROXY_TOKEN={{ $rot['bearer_token'] }}</pre>
                                             'clock_skew_warning' => 'Time Drift',
                                             'device_down_offline' => 'Device Down',
                                             'device_up_offline' => 'Device Up',
+                                            'bgp_peer_down_offline' => 'BGP Down',
+                                            'bgp_peer_up_offline' => 'BGP Up',
+                                            'agent_update_succeeded' => 'Agent Updated',
+                                            'agent_update_rolled_back' => 'Update Rolled Back',
                                             'buffer_retention_pruned' => 'Buffer Pruned',
                                             'chain_reset' => 'Re-sync',
                                             default => $event->event_type,
@@ -540,39 +570,81 @@ LIBRENMS_PROXY_TOKEN={{ $rot['bearer_token'] }}</pre>
 
             <div class="col-md-5">
                 <div class="panel panel-default">
-                    <div class="panel-heading"><strong>Recent Sync Logs</strong></div>
+                    <div class="panel-heading clearfix">
+                        <strong>Sync Status</strong>
+                        <span class="pull-right text-muted" style="font-size: 12px;">Last 24h summary per branch</span>
+                    </div>
                     <div class="table-responsive">
                         <table class="table table-hover table-condensed" style="margin-bottom: 0;">
                             <thead>
                                 <tr>
                                     <th>Branch</th>
-                                    <th>Data Time</th>
+                                    <th>Last Sync</th>
                                     <th>Devices</th>
+                                    <th>24h Cycles</th>
                                     <th>Status</th>
                                 </tr>
                             </thead>
                             <tbody>
-                                @forelse ($recentBatches as $batch)
+                                @forelse ($syncSummaries as $summary)
+                                    @php
+                                        $summaryBadgeClass = match ($summary['status']) {
+                                            'applied' => 'label-success',
+                                            'queued' => 'label-info',
+                                            'idle' => 'label-default',
+                                            default => 'label-danger',
+                                        };
+                                        $summaryLabel = match ($summary['status']) {
+                                            'applied' => 'Synced',
+                                            'idle' => 'Waiting',
+                                            default => ucfirst((string) $summary['status']),
+                                        };
+                                    @endphp
                                     <tr>
-                                        <td><code>{{ $batch->proxyNode?->site_code ?? '-' }}</code></td>
-                                        <td>{{ \Illuminate\Support\Carbon::createFromTimestamp($batch->collected_at)->format('Y-m-d H:i') }}</td>
-                                        <td>{{ $batch->sample_count }}</td>
-                                        @php
-                                            $batchBadgeClass = match ($batch->status) {
-                                                'applied' => 'label-success',
-                                                'queued' => 'label-info',
-                                                default => 'label-danger',
-                                            };
-                                        @endphp
-                                        <td><span class="label {{ $batchBadgeClass }}">{{ $batch->status === 'applied' ? 'Synced' : ucfirst($batch->status) }}</span></td>
+                                        <td><code>{{ $summary['site_code'] }}</code></td>
+                                        <td style="white-space:nowrap;">{{ $summary['last_collected_at'] ? \Illuminate\Support\Carbon::createFromTimestamp($summary['last_collected_at'])->format('Y-m-d H:i') : 'Never' }}</td>
+                                        <td>{{ $summary['sample_count'] }}</td>
+                                        <td>{{ $summary['cycles_24h'] }}</td>
+                                        <td><span class="label {{ $summaryBadgeClass }}">{{ $summaryLabel }}</span></td>
                                     </tr>
                                 @empty
-                                    <tr><td colspan="4" class="text-muted text-center">No sync logs yet.</td></tr>
+                                    <tr><td colspan="5" class="text-muted text-center">No proxies configured yet.</td></tr>
                                 @endforelse
                             </tbody>
                         </table>
                     </div>
                 </div>
+
+                @if ($problemBatches->isNotEmpty())
+                    <div class="panel panel-default" style="margin-top: 15px;">
+                        <div class="panel-heading"><strong>Pending / Failed Batches</strong></div>
+                        <div class="table-responsive">
+                            <table class="table table-hover table-condensed" style="margin-bottom: 0;">
+                                <thead>
+                                    <tr>
+                                        <th>Branch</th>
+                                        <th>Data Time</th>
+                                        <th>Devices</th>
+                                        <th>Status</th>
+                                    </tr>
+                                </thead>
+                                <tbody>
+                                    @foreach ($problemBatches as $batch)
+                                        @php
+                                            $batchBadgeClass = $batch->status === 'queued' ? 'label-info' : 'label-danger';
+                                        @endphp
+                                        <tr>
+                                            <td><code>{{ $batch->proxyNode?->site_code ?? '-' }}</code></td>
+                                            <td style="white-space:nowrap;">{{ \Illuminate\Support\Carbon::createFromTimestamp($batch->collected_at)->format('Y-m-d H:i') }}</td>
+                                            <td>{{ $batch->sample_count }}</td>
+                                            <td><span class="label {{ $batchBadgeClass }}">{{ ucfirst($batch->status) }}</span></td>
+                                        </tr>
+                                    @endforeach
+                                </tbody>
+                            </table>
+                        </div>
+                    </div>
+                @endif
             </div>
         </div>
     @endif
@@ -603,7 +675,7 @@ LIBRENMS_PROXY_TOKEN={{ $rot['bearer_token'] }}</pre>
                     <form method="post" action="{{ route('librenms-proxy.settings.auto-update') }}" style="display: inline-block; margin: 0;">
                         @csrf
                         <input type="hidden" name="mode" value="paused">
-                        <button type="submit" class="btn btn-danger btn-xs">Pause Updates</button>
+                        <button type="submit" class="btn btn-default btn-xs">Pause Updates</button>
                     </form>
                     <button type="submit" form="form-fleet-auto-update" class="btn btn-primary btn-xs">Save</button>
                 </div>
@@ -642,7 +714,7 @@ LIBRENMS_PROXY_TOKEN={{ $rot['bearer_token'] }}</pre>
                         </div>
                         <div class="col-md-4 form-group" style="margin-bottom: 10px;">
                             <label>Safety Checks</label>
-                            <div class="well well-sm" style="margin-bottom: 0; padding: 8px 10px; font-size: 12px;">
+                            <div class="lnp-safety-box">
                                 <div>Checksum (SHA-256): <strong>Always On</strong></div>
                                 <div>Auto-Rollback: <strong>60s if offline</strong></div>
                                 <div>Update Delay: <strong>Random 0&ndash;3 min</strong></div>

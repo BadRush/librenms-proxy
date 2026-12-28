@@ -37,7 +37,7 @@ final class HistoryPruningService
         $reference = $now ?? now();
         $chunk = max(50, $chunkSize);
 
-        $bDays = max(1, $batchesDays ?? (int) config('librenms-proxy.batch_history_retention_days', 30));
+        $bDays = max(1, $batchesDays ?? (int) config('librenms-proxy.batch_history_retention_days', 7));
         $eDays = max(1, $eventsDays ?? (int) config('librenms-proxy.event_history_retention_days', 90));
         $dDays = max(1, $discoveryDays ?? (int) config('librenms-proxy.discovery_history_retention_days', 30));
 

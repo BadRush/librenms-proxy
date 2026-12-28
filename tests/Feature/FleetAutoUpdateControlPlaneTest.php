@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace BadRush\Proxy\Tests\Feature;
 
+use BadRush\Proxy\Models\ProxyIngestBatch;
 use BadRush\Proxy\Models\ProxyNode;
 use BadRush\Proxy\Models\ProxyOfflineEvent;
 use BadRush\Proxy\Services\FleetUpdatePolicyService;
@@ -174,6 +175,7 @@ final class FleetAutoUpdateControlPlaneTest extends TestCase
 
     public function test_dashboard_renders_natural_auto_update_controls_on_settings_and_proxies_tabs(): void
     {
+        config()->set('librenms-proxy.rrd_dir', null);
         $this->createProxy('Bandung Branch', 'br-bdg', 'tok-bdg', '0.8.2', ProxyNode::UPDATE_POLICY_CANARY);
 
         $this->post('/plugins/librenms-proxy/settings/auto-update', [
@@ -188,7 +190,9 @@ final class FleetAutoUpdateControlPlaneTest extends TestCase
             ->assertSee('Auto &mdash; Follow LibreNMS Plugin', false)
             ->assertSee('Updates automatically whenever LibreNMS updates this plugin')
             ->assertSee('Plugin Version')
-            ->assertSee('Agent Versions');
+            ->assertSee('Agent Versions')
+            ->assertSee('/opt/librenms/rrd')
+            ->assertSee('#librenms-proxy-root code', false);
 
         $this->get('/plugins/librenms-proxy?tab=proxies')
             ->assertOk()
@@ -196,6 +200,68 @@ final class FleetAutoUpdateControlPlaneTest extends TestCase
             ->assertSee('Test First (Canary)')
             ->assertSee('Off (Manual)')
             ->assertSee('Updating to v');
+    }
+
+    public function test_events_tab_summarizes_sync_status_per_branch_and_formats_event_labels(): void
+    {
+        $node = $this->createProxy('Jakarta Core', 'jkt-cyber-1', 'tok-jkt2', '0.9.0', ProxyNode::UPDATE_POLICY_AUTO);
+
+        ProxyOfflineEvent::query()->create([
+            'proxy_node_id' => $node->id,
+            'event_type' => 'bgp_peer_down_offline',
+            'severity' => 'critical',
+            'occurred_at' => time(),
+            'message' => 'BGP peer 172.24.72.33 changed established -> idle',
+        ]);
+        ProxyOfflineEvent::query()->create([
+            'proxy_node_id' => $node->id,
+            'event_type' => 'agent_update_succeeded',
+            'severity' => 'info',
+            'occurred_at' => time(),
+            'message' => 'Agent updated on proxy Jakarta Core: v0.8.2 -> v0.9.0.',
+        ]);
+
+        foreach ([1, 2, 3] as $seq) {
+            ProxyIngestBatch::query()->create([
+                'proxy_node_id' => $node->id,
+                'chain_generation' => 1,
+                'seq' => $seq,
+                'collected_at' => time() - (300 * (3 - $seq)),
+                'prev_hash' => ProxyNode::GENESIS_HASH,
+                'chain_hash' => str_repeat((string) $seq, 64),
+                'payload_sha256' => str_repeat((string) $seq, 64),
+                'sample_count' => 4,
+                'status' => ProxyIngestBatch::STATUS_APPLIED,
+                'received_at' => now()->subMinutes(5 * (3 - $seq)),
+            ]);
+        }
+
+        $this->get('/plugins/librenms-proxy?tab=events')
+            ->assertOk()
+            ->assertSee('Sync Status')
+            ->assertSee('Last 24h summary per branch')
+            ->assertSee('BGP Down')
+            ->assertSee('Agent Updated')
+            ->assertDontSee('bgp_peer_down_offline')
+            ->assertDontSee('Pending / Failed Batches');
+
+        // When a failed batch exists, the problem table surfaces automatically
+        ProxyIngestBatch::query()->create([
+            'proxy_node_id' => $node->id,
+            'chain_generation' => 1,
+            'seq' => 4,
+            'collected_at' => time(),
+            'prev_hash' => ProxyNode::GENESIS_HASH,
+            'chain_hash' => str_repeat('4', 64),
+            'payload_sha256' => str_repeat('4', 64),
+            'sample_count' => 4,
+            'status' => ProxyIngestBatch::STATUS_FAILED,
+            'received_at' => now(),
+        ]);
+
+        $this->get('/plugins/librenms-proxy?tab=events')
+            ->assertOk()
+            ->assertSee('Pending / Failed Batches');
     }
 
     private function createProxy(string $name, string $siteCode, string $token, string $agentVersion, string $updatePolicy): ProxyNode

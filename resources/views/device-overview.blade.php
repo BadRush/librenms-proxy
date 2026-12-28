@@ -12,7 +12,7 @@
             @if ($mapping && $mapping->proxyNode)
                 <table class="table table-condensed" style="margin-bottom: 0;">
                     <tr><td class="text-muted">Branch</td><td><strong>{{ $mapping->proxyNode->name }}</strong> ({{ $mapping->proxyNode->site_code }})</td></tr>
-                    <tr><td class="text-muted">Local IP</td><td><code>{{ $mapping->target_ip }}</code></td></tr>
+                    <tr><td class="text-muted">Local IP</td><td><code style="color:inherit;background-color:rgba(128,128,128,0.16);border:1px solid rgba(128,128,128,0.24);padding:1px 6px;border-radius:3px;">{{ $mapping->target_ip }}</code></td></tr>
                     <tr><td class="text-muted">Pending Sync</td><td>{{ $mapping->proxyNode->queued_batches > 0 ? $mapping->proxyNode->queued_batches.' cycles' : '0' }}</td></tr>
                     <tr><td class="text-muted">Last Seen</td><td>{{ $mapping->proxyNode->last_heartbeat_at ? $mapping->proxyNode->last_heartbeat_at->diffForHumans() : 'Never' }}</td></tr>
                     <tr>

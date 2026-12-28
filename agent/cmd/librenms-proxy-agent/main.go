@@ -22,7 +22,7 @@ import (
 	"github.com/BadRush/librenms-proxy/agent/internal/updater"
 )
 
-const agentVersion = "0.9.0"
+const agentVersion = "0.9.1"
 
 func main() {
 	showVersion := flag.Bool("version", false, "Print agent version and exit")
