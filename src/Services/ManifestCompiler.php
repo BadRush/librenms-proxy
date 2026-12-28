@@ -73,12 +73,14 @@ final class ManifestCompiler
         $hasPorts = Schema::hasTable('ports');
         $hasProcessors = Schema::hasTable('processors');
         $hasMempools = Schema::hasTable('mempools');
+        $hasMempoolDeleted = $hasMempools && Schema::hasColumn('mempools', 'mempool_deleted');
         $hasSensors = Schema::hasTable('sensors');
+        $hasSensorDeleted = $hasSensors && Schema::hasColumn('sensors', 'sensor_deleted');
         $hasSensorUserFunc = $hasSensors && Schema::hasColumn('sensors', 'user_func');
         $hasBgpPeers = Schema::hasTable('bgpPeers');
 
         $devices = $maps
-            ->map(function (ProxyDeviceMap $map) use ($hasPorts, $hasProcessors, $hasMempools, $hasSensors, $hasSensorUserFunc, $hasBgpPeers): array {
+            ->map(function (ProxyDeviceMap $map) use ($hasPorts, $hasProcessors, $hasMempools, $hasMempoolDeleted, $hasSensors, $hasSensorDeleted, $hasSensorUserFunc, $hasBgpPeers): array {
                 $profile = $map->snmp_profile ?? [];
                 $ports = is_array($profile['ports'] ?? null) ? $profile['ports'] : [];
                 $processors = is_array($profile['processors'] ?? null) ? $profile['processors'] : [];
@@ -117,8 +119,12 @@ final class ManifestCompiler
                     }
 
                     if ($mempools === [] && $hasMempools) {
-                        $mempools = DB::table('mempools')
-                            ->where('device_id', $map->device_id)
+                        $mempoolQuery = DB::table('mempools')
+                            ->where('device_id', $map->device_id);
+                        if ($hasMempoolDeleted) {
+                            $mempoolQuery->where('mempool_deleted', 0);
+                        }
+                        $mempools = $mempoolQuery
                             ->orderBy('mempool_id')
                             ->get(['mempool_id', 'mempool_type', 'mempool_class', 'mempool_index', 'mempool_precision', 'mempool_used_oid', 'mempool_free_oid', 'mempool_total_oid'])
                             ->map(static function (object $m): array {
@@ -152,8 +158,12 @@ final class ManifestCompiler
                         if ($hasSensorUserFunc) {
                             $sensorCols[] = 'user_func';
                         }
-                        $sensors = DB::table('sensors')
-                            ->where('device_id', $map->device_id)
+                        $sensorQuery = DB::table('sensors')
+                            ->where('device_id', $map->device_id);
+                        if ($hasSensorDeleted) {
+                            $sensorQuery->where('sensor_deleted', 0);
+                        }
+                        $sensors = $sensorQuery
                             ->orderBy('sensor_id')
                             ->get($sensorCols)
                             ->map(static function (object $s) use ($hasSensorUserFunc): array {

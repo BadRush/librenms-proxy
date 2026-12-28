@@ -20,7 +20,7 @@ import (
 	"github.com/BadRush/librenms-proxy/agent/internal/updater"
 )
 
-const agentVersion = "0.8.0"
+const agentVersion = "0.8.1"
 
 func main() {
 	showVersion := flag.Bool("version", false, "Print agent version and exit")
@@ -238,7 +238,20 @@ func main() {
 				}
 			}
 			if manifest == nil || hb.ManifestVersion > manifest.ManifestVersion {
+				prevDevices := make(map[string]struct{})
+				if manifest != nil {
+					for _, d := range manifest.Devices {
+						prevDevices[d.LogicalHostname] = struct{}{}
+					}
+				}
 				if m, _, mErr := client.RefreshManifest(ctx); mErr == nil && m != nil {
+					hasNewDevice := false
+					for _, d := range m.Devices {
+						if _, existed := prevDevices[d.LogicalHostname]; !existed {
+							hasNewDevice = true
+							break
+						}
+					}
 					manifest = m
 					if m.PollIntervalSec >= 60 {
 						newInterval := time.Duration(m.PollIntervalSec) * time.Second
@@ -249,6 +262,11 @@ func main() {
 						}
 					}
 					log.Printf("refreshed manifest v%d (%d devices)", m.ManifestVersion, len(m.Devices))
+					if hasNewDevice {
+						log.Printf("newly assigned device(s) detected in manifest v%d; triggering immediate poll cycle", m.ManifestVersion)
+						runPollCycle()
+						pollTicker.Reset(pollInterval)
+					}
 				}
 			}
 			if replayed, dErr := client.DrainFIFO(ctx, 50); dErr != nil {

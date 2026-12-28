@@ -167,7 +167,7 @@ final class ReverseSnmpRelayService
                 }
             }
             $walkPlan = is_string($knownOs) && $knownOs !== ''
-                ? $this->yamlCompiler->compileWalkPlan($knownOs)
+                ? $this->yamlCompiler->compileAgentWalkPlan($knownOs)
                 : [];
 
             return [
@@ -263,11 +263,14 @@ final class ReverseSnmpRelayService
         $previousOs = $map->detected_os;
         $effectiveOs = $detectedOs ?? $previousOs;
 
+        $evaluatedSensorScopes = [];
+
         // Evaluate generic OID walks returned by the Go Agent against LibreNMS Master YAML definitions
         if ($effectiveOs !== null && $effectiveOs !== '' && $walkResults !== []) {
             $plan = $this->yamlCompiler->compileWalkPlan($effectiveOs);
             if ($plan !== []) {
                 $evaluated = $this->yamlCompiler->evaluateGenericWalks($effectiveOs, $plan, $walkResults);
+                $evaluatedSensorScopes = $evaluated['evaluated_sensor_scopes'];
                 foreach ($evaluated['sensors'] as $evalSensor) {
                     $sensorsInput[] = [
                         'class' => $evalSensor['class'],
@@ -275,6 +278,8 @@ final class ReverseSnmpRelayService
                         'index' => $evalSensor['index'],
                         'oid' => $evalSensor['oid'],
                         'descr' => $evalSensor['descr'],
+                        'descr_resolved' => $evalSensor['descr_resolved'],
+                        'group' => $evalSensor['group'],
                         'value' => $evalSensor['current'],
                         'divisor' => $evalSensor['divisor'],
                         'multiplier' => $evalSensor['multiplier'],
@@ -294,6 +299,7 @@ final class ReverseSnmpRelayService
             $job,
             $map,
             $deviceId,
+            $effectiveOs,
             $detectedOs,
             $detectedHw,
             $detectedSn,
@@ -304,10 +310,15 @@ final class ReverseSnmpRelayService
             $processorsInput,
             $mempoolsInput,
             $sensorsInput,
+            $evaluatedSensorScopes,
             $bgpPeersInput,
             $neighborsInput
         ): array {
             $now = now();
+            $isMySql = in_array(DB::getDriverName(), ['mysql', 'mariadb'], true);
+            $nowDbTimestamp = $isMySql
+                ? DB::raw(sprintf('FROM_UNIXTIME(%d)', $now->getTimestamp()))
+                : $now->toDateTimeString();
 
             $portCount = 0;
             $processorCount = 0;
@@ -330,7 +341,7 @@ final class ReverseSnmpRelayService
                     'os' => $detectedOs,
                     'hardware' => $detectedHw,
                     'serial' => $detectedSn,
-                    'last_discovered' => $now->toDateTimeString(),
+                    'last_discovered' => $nowDbTimestamp,
                 ], static fn (mixed $v): bool => $v !== null);
 
                 DB::table('devices')->where('device_id', $deviceId)->update($devUpdates);
@@ -407,11 +418,20 @@ final class ReverseSnmpRelayService
                 $precision = is_numeric($proc['precision'] ?? null) ? max(1, (int) $proc['precision']) : 1;
 
                 if ($hasProcessorsTable) {
+                    $oidWithDot = '.'.ltrim($oid, '.');
+                    $oidWithoutDot = ltrim($oid, '.');
                     $existingProcId = DB::table('processors')
                         ->where('device_id', $deviceId)
                         ->where('processor_type', $type)
                         ->where('processor_index', $index)
                         ->value('processor_id');
+                    if ($existingProcId === null) {
+                        $existingProcId = DB::table('processors')
+                            ->where('device_id', $deviceId)
+                            ->whereIn('processor_oid', [$oidWithDot, $oidWithoutDot])
+                            ->orderBy('processor_id')
+                            ->value('processor_id');
+                    }
 
                     $procPayload = [
                         'processor_oid' => $oid,
@@ -516,6 +536,9 @@ final class ReverseSnmpRelayService
 
             // 4. Upsert Health Sensors (Temperature, Voltage, etc.)
             $hasSensorsTable = $deviceId !== null && Schema::hasTable('sensors');
+            $hasSensorUserFuncCol = $hasSensorsTable && Schema::hasColumn('sensors', 'user_func');
+            $hasSensorGroupCol = $hasSensorsTable && Schema::hasColumn('sensors', 'group');
+            $keptSensorIds = [];
             foreach ($sensorsInput as $sensor) {
                 if (! is_array($sensor) || ! is_string($sensor['oid'] ?? null) || trim($sensor['oid']) === '') {
                     continue;
@@ -525,34 +548,65 @@ final class ReverseSnmpRelayService
                 $index = $this->cleanString((string) ($sensor['index'] ?? '0'), 64) ?? '0';
                 $oid = substr(trim($sensor['oid']), 0, 255);
                 $descr = $this->cleanString($sensor['descr'] ?? null, 255) ?? ucfirst($class);
+                $descrResolved = array_key_exists('descr_resolved', $sensor) ? (bool) $sensor['descr_resolved'] : true;
+                $group = $this->cleanString($sensor['group'] ?? null, 255);
                 $value = is_numeric($sensor['value'] ?? null) ? (float) $sensor['value'] : 0.0;
                 $divisor = is_numeric($sensor['divisor'] ?? null) && (float) $sensor['divisor'] != 0.0 ? (float) $sensor['divisor'] : 1.0;
                 $multiplier = is_numeric($sensor['multiplier'] ?? null) && (float) $sensor['multiplier'] != 0.0 ? (float) $sensor['multiplier'] : 1.0;
                 $userFunc = $this->cleanString($sensor['user_func'] ?? null, 64);
 
                 if ($hasSensorsTable) {
-                    $existingSensorId = DB::table('sensors')
+                    $oidWithDot = '.'.ltrim($oid, '.');
+                    $oidWithoutDot = ltrim($oid, '.');
+
+                    $existingSensor = DB::table('sensors')
                         ->where('device_id', $deviceId)
                         ->where('sensor_class', $class)
                         ->where('sensor_type', $type)
                         ->where('sensor_index', $index)
-                        ->value('sensor_id');
+                        ->first(['sensor_id', 'sensor_descr']);
+
+                    if ($existingSensor === null) {
+                        // Deduplicate against existing native LibreNMS Master sensors that share the
+                        // exact same (device_id, sensor_class, sensor_oid) under a different index/type.
+                        $existingSensor = DB::table('sensors')
+                            ->where('device_id', $deviceId)
+                            ->where('sensor_class', $class)
+                            ->whereIn('sensor_oid', [$oidWithDot, $oidWithoutDot])
+                            ->orderBy('sensor_id')
+                            ->first(['sensor_id', 'sensor_descr']);
+                    }
+
+                    $existingSensorId = $existingSensor !== null ? (int) $existingSensor->sensor_id : null;
+                    $effectiveDescr = $descr;
+                    if (
+                        $existingSensor !== null
+                        && ! $descrResolved
+                        && is_string($existingSensor->sensor_descr ?? null)
+                        && trim($existingSensor->sensor_descr) !== ''
+                        && ! $this->isGenericFallbackSensorDescr($existingSensor->sensor_descr, $class)
+                    ) {
+                        $effectiveDescr = trim($existingSensor->sensor_descr);
+                    }
 
                     $sensorPayload = [
                         'sensor_oid' => $oid,
-                        'sensor_descr' => $descr,
+                        'sensor_descr' => $effectiveDescr,
                         'sensor_current' => $value,
                         'sensor_divisor' => (int) round($divisor),
                         'sensor_multiplier' => (int) round($multiplier),
                         'sensor_deleted' => 0,
                     ];
-                    if ($userFunc !== null && Schema::hasColumn('sensors', 'user_func')) {
+                    if ($userFunc !== null && $hasSensorUserFuncCol) {
                         $sensorPayload['user_func'] = $userFunc;
+                    }
+                    if ($group !== null && $hasSensorGroupCol) {
+                        $sensorPayload['group'] = $group;
                     }
 
                     if ($existingSensorId !== null) {
-                        DB::table('sensors')->where('sensor_id', (int) $existingSensorId)->update($sensorPayload);
-                        $sensorId = (int) $existingSensorId;
+                        DB::table('sensors')->where('sensor_id', $existingSensorId)->update($sensorPayload);
+                        $sensorId = $existingSensorId;
                     } else {
                         $sensorPayload['device_id'] = $deviceId;
                         $sensorPayload['sensor_class'] = $class;
@@ -560,6 +614,7 @@ final class ReverseSnmpRelayService
                         $sensorPayload['sensor_index'] = $index;
                         $sensorId = (int) DB::table('sensors')->insertGetId($sensorPayload);
                     }
+                    $keptSensorIds[] = $sensorId;
                     $profileSensors[] = array_filter([
                         'sensor_id' => $sensorId,
                         'class' => $class,
@@ -583,6 +638,42 @@ final class ReverseSnmpRelayService
                     ], static fn (mixed $v): bool => $v !== null);
                 }
                 $sensorCount++;
+            }
+
+            // Self-healing cleanup: remove stale/misclassified or duplicate proxy-discovered
+            // sensors under walked YAML base OIDs that were filtered out by `skip_values` or
+            // superseded by an existing native Master sensor with the same (class, oid).
+            if (
+                $hasSensorsTable
+                && $effectiveOs !== null
+                && $effectiveOs !== ''
+                && $evaluatedSensorScopes !== []
+            ) {
+                $keptLookup = array_values(array_unique($keptSensorIds));
+                foreach ($evaluatedSensorScopes as $baseOid => $evaluatedClasses) {
+                    if ($evaluatedClasses === []) {
+                        continue;
+                    }
+                    $baseWithDot = '.'.ltrim($baseOid, '.');
+                    $baseWithoutDot = ltrim($baseOid, '.');
+
+                    $pruneQuery = DB::table('sensors')
+                        ->where('device_id', $deviceId)
+                        ->where('sensor_type', $effectiveOs)
+                        ->whereIn('sensor_class', $evaluatedClasses)
+                        ->where(static function ($q) use ($baseWithDot, $baseWithoutDot): void {
+                            $q->where('sensor_oid', 'like', $baseWithDot.'.%')
+                                ->orWhere('sensor_oid', 'like', $baseWithoutDot.'.%')
+                                ->orWhere('sensor_oid', $baseWithDot)
+                                ->orWhere('sensor_oid', $baseWithoutDot);
+                        });
+
+                    if ($keptLookup !== []) {
+                        $pruneQuery->whereNotIn('sensor_id', $keptLookup);
+                    }
+
+                    $pruneQuery->delete();
+                }
             }
 
             // 5. Upsert BGP Peers (BGP4-MIB -> native `bgpPeers`)
@@ -821,15 +912,27 @@ final class ReverseSnmpRelayService
         return substr($trimmed, 0, $maxLen);
     }
 
+    private function isGenericFallbackSensorDescr(string $descr, string $class): bool
+    {
+        $pattern = '/^'.preg_quote(ucfirst($class), '/').'\s+[0-9.]+$/i';
+
+        return preg_match($pattern, trim($descr)) === 1;
+    }
+
     private function logEvent(?int $deviceId, string $message, int $severity): void
     {
         if ($deviceId === null || ! Schema::hasTable('eventlog')) {
             return;
         }
 
+        $isMySql = in_array(DB::getDriverName(), ['mysql', 'mariadb'], true);
+        $datetime = $isMySql
+            ? DB::raw(sprintf('FROM_UNIXTIME(%d)', time()))
+            : now()->toDateTimeString();
+
         DB::table('eventlog')->insert([
             'device_id' => $deviceId,
-            'datetime' => now()->toDateTimeString(),
+            'datetime' => $datetime,
             'message' => substr($message, 0, 255),
             'type' => 'discovery',
             'reference' => 'librenms-proxy',

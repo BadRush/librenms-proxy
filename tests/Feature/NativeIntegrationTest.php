@@ -39,7 +39,11 @@ final class NativeIntegrationTest extends TestCase
             $table->string('hardware')->nullable();
             $table->string('serial')->nullable();
             $table->timestamp('last_polled')->nullable();
+            $table->timestamp('last_poll_attempted')->nullable();
+            $table->double('last_polled_timetaken')->nullable();
             $table->timestamp('last_ping')->nullable();
+            $table->double('last_ping_timetaken')->nullable();
+            $table->boolean('disabled')->default(false);
         });
 
         Schema::create('ports', function (Blueprint $table): void {
@@ -482,7 +486,10 @@ final class NativeIntegrationTest extends TestCase
         $device = DB::table('devices')->where('device_id', $deviceId)->first();
         self::assertNotNull($device);
         self::assertSame('2026-12-27 23:35:00', (string) $device->last_polled);
+        self::assertSame('2026-12-27 23:35:00', (string) $device->last_poll_attempted);
+        self::assertSame(0.5, (float) $device->last_polled_timetaken);
         self::assertSame('2026-12-27 23:35:00', (string) $device->last_ping);
+        self::assertSame(1.2, (float) $device->last_ping_timetaken);
 
         $port = DB::table('ports')->where('port_id', $portId)->first();
         self::assertNotNull($port);
@@ -499,5 +506,86 @@ final class NativeIntegrationTest extends TestCase
         self::assertNotNull($sensor);
         self::assertSame(44.0, (float) $sensor->sensor_current);
         self::assertSame(42.5, (float) $sensor->sensor_prev);
+    }
+
+    public function test_heartbeat_reconciles_native_poller_group_changes_and_historical_replay_never_regresses_last_polled(): void
+    {
+        $this->createSimulatedLibreNmsTables();
+
+        $token = 'lnp_reconcile_tok';
+        $node = ProxyNode::query()->create([
+            'proxy_uuid' => (string) Str::uuid(),
+            'name' => 'Jakarta Edge',
+            'site_code' => 'br-jkt',
+            'tier' => 'full',
+            'token_hash' => hash('sha256', $token),
+            'signing_secret' => 'sec-jkt',
+            'status' => 'online',
+            'manifest_version' => 1,
+        ]);
+
+        /** @var PollerGroupSyncService $pgSync */
+        $pgSync = $this->app->make(PollerGroupSyncService::class);
+        $pgId = $pgSync->ensurePollerGroupForProxy($node);
+        self::assertNotNull($pgId);
+
+        // Simulate legacy dbUpdate() / direct SQL moving a device into the proxy's poller_group
+        $deviceId = (int) DB::table('devices')->insertGetId([
+            'hostname' => 'jkt-core-01',
+            'overwrite_ip' => '10.30.0.1',
+            'poller_group' => $pgId,
+            'status' => 1,
+            'disabled' => false,
+        ]);
+
+        self::assertSame(0, ProxyDeviceMap::query()->where('device_id', $deviceId)->count());
+
+        // Heartbeat reconciles native poller_group immediately and bumps manifest_version
+        $this->postJson('/api/proxy/v1/heartbeat', [
+            'agent_epoch' => time(),
+            'queued_batches' => 0,
+            'sqlite_bytes' => 4096,
+            'agent_version' => '0.8.0',
+        ], [
+            'Authorization' => 'Bearer '.$token,
+            'X-Proxy-Id' => $node->proxy_uuid,
+        ])->assertOk()->assertJsonPath('manifest_version', 2);
+
+        self::assertDatabaseHas('proxy_device_maps', [
+            'proxy_node_id' => $node->id,
+            'device_id' => $deviceId,
+            'logical_hostname' => 'jkt-core-01',
+            'target_ip' => '10.30.0.1',
+            'enabled' => 1,
+        ]);
+
+        // Live sample sets last_polled; older historical replay batch must NOT regress last_polled backwards
+        $sync = app(LibreNmsNativeSyncService::class);
+        $liveTs = time();
+        $oldTs = $liveTs - 3600;
+
+        $sync->applyBatch($node, [[
+            'logical_hostname' => 'jkt-core-01',
+            'ts' => $liveTs,
+            'poll_duration_sec' => 1.75,
+            'icmp' => ['status' => 1, 'rtt_avg_ms' => 3.4],
+        ]]);
+        $afterLive = (string) DB::table('devices')->where('device_id', $deviceId)->value('last_polled');
+        self::assertNotSame('', $afterLive);
+        self::assertSame(1.75, (float) DB::table('devices')->where('device_id', $deviceId)->value('last_polled_timetaken'));
+
+        $sync->applyBatch($node, [[
+            'logical_hostname' => 'jkt-core-01',
+            'ts' => $oldTs,
+            'icmp' => ['status' => 1, 'rtt_avg_ms' => 2.1],
+        ]]);
+        $afterReplay = (string) DB::table('devices')->where('device_id', $deviceId)->value('last_polled');
+        self::assertSame($afterLive, $afterReplay);
+
+        // Moving device back to Master (poller_group = 0) via raw SQL -> reconciled & detached
+        DB::table('devices')->where('device_id', $deviceId)->update(['poller_group' => 0]);
+        $reconciled = $pgSync->reconcileNativePollerGroups($node);
+        self::assertSame(1, $reconciled['detached']);
+        self::assertSame(0, ProxyDeviceMap::query()->where('device_id', $deviceId)->count());
     }
 }

@@ -65,8 +65,12 @@ final class LibreNmsNativeSyncService
 
         $hasDevicesTable = Schema::hasTable('devices');
         $hasLastPingColumn = $hasDevicesTable && Schema::hasColumn('devices', 'last_ping');
+        $hasLastPingTimetakenColumn = $hasDevicesTable && Schema::hasColumn('devices', 'last_ping_timetaken');
+        $hasLastPollAttemptedColumn = $hasDevicesTable && Schema::hasColumn('devices', 'last_poll_attempted');
+        $hasLastPolledTimetakenColumn = $hasDevicesTable && Schema::hasColumn('devices', 'last_polled_timetaken');
         $hasStatusColumn = $hasDevicesTable && Schema::hasColumn('devices', 'status');
         $hasStatusReasonColumn = $hasDevicesTable && Schema::hasColumn('devices', 'status_reason');
+        $isMySql = in_array(DB::getDriverName(), ['mysql', 'mariadb'], true);
         $hasPortsTable = Schema::hasTable('ports');
         $hasPortInPrev = $hasPortsTable && Schema::hasColumn('ports', 'ifInOctets_prev');
         $hasPortOutPrev = $hasPortsTable && Schema::hasColumn('ports', 'ifOutOctets_prev');
@@ -95,6 +99,16 @@ final class LibreNmsNativeSyncService
 
             $deviceMap = $allowedMap[$logicalHost];
             $deviceId = $deviceMap->device_id;
+            if ($deviceId === null && $hasDevicesTable && $node->poller_group_id !== null) {
+                $matchedId = DB::table('devices')
+                    ->where('hostname', $logicalHost)
+                    ->where('poller_group', $node->poller_group_id)
+                    ->value('device_id');
+                if ($matchedId !== null) {
+                    $deviceId = (int) $matchedId;
+                    $deviceMap->forceFill(['device_id' => $deviceId])->save();
+                }
+            }
             $deviceUpdates = [];
 
             // 1. OS / Hardware / Serial inventory update
@@ -149,7 +163,10 @@ final class LibreNmsNativeSyncService
                     $deviceUpdates['status_reason'] = $icmpStatus > 0 ? '' : 'icmp';
                 }
                 if ($hasLastPingColumn) {
-                    $deviceUpdates['last_ping'] = Carbon::createFromTimestamp($ts, $appTimezone)->toDateTimeString();
+                    $deviceUpdates['last_ping'] = $this->formatDeviceTimestamp($ts, $appTimezone, $isMySql, 'last_ping');
+                }
+                if ($hasLastPingTimetakenColumn) {
+                    $deviceUpdates['last_ping_timetaken'] = round(max(0.0, $avg), 2);
                 }
             }
 
@@ -456,11 +473,53 @@ final class LibreNmsNativeSyncService
                         }
                     }
                 }
-                $deviceUpdates['last_polled'] = Carbon::createFromTimestamp($ts, $appTimezone)->toDateTimeString();
+                $lastPolledVal = $this->formatDeviceTimestamp($ts, $appTimezone, $isMySql, 'last_polled');
+                if (! $isMySql && is_string($lastPolledVal) && $ts < (time() - 600)) {
+                    $existingLastPolled = DB::table('devices')->where('device_id', $deviceId)->value('last_polled');
+                    if (! is_string($existingLastPolled) || $existingLastPolled === '' || $lastPolledVal >= $existingLastPolled) {
+                        $deviceUpdates['last_polled'] = $lastPolledVal;
+                    }
+                } else {
+                    $deviceUpdates['last_polled'] = $lastPolledVal;
+                }
+                if ($hasLastPollAttemptedColumn) {
+                    $deviceUpdates['last_poll_attempted'] = $this->formatDeviceTimestamp($ts, $appTimezone, $isMySql, 'last_poll_attempted');
+                }
+                if ($hasLastPolledTimetakenColumn) {
+                    $pollDuration = is_numeric($sample['poll_duration_sec'] ?? null)
+                        ? max(0.01, (float) $sample['poll_duration_sec'])
+                        : 0.5;
+                    $deviceUpdates['last_polled_timetaken'] = round($pollDuration, 2);
+                }
                 DB::table('devices')->where('device_id', $deviceId)->update($deviceUpdates);
             }
         }
 
         return $applied;
+    }
+
+    /**
+     * Format a Unix epoch timestamp into the database server's exact session timezone so
+     * LibreNMS `NOW()` comparisons (e.g. `Checks.php` 15-minute unpolled check and
+     * `poll-log.inc.php`) never suffer from PHP-FPM vs CLI vs MariaDB timezone drift.
+     *
+     * Historical replay samples (`$ts < time() - 600`) use `GREATEST(...)` on MySQL/MariaDB
+     * so replaying buffered offline batches never moves `last_polled` backwards.
+     */
+    private function formatDeviceTimestamp(int $ts, string $appTimezone, bool $isMySql, ?string $monotonicColumn = null): mixed
+    {
+        if ($isMySql) {
+            if ($monotonicColumn !== null && $ts < (time() - 600)) {
+                return DB::raw(sprintf(
+                    "GREATEST(COALESCE(`%s`, '1970-01-01 00:00:00'), FROM_UNIXTIME(%d))",
+                    $monotonicColumn,
+                    $ts,
+                ));
+            }
+
+            return DB::raw(sprintf('FROM_UNIXTIME(%d)', $ts));
+        }
+
+        return Carbon::createFromTimestamp($ts, $appTimezone)->toDateTimeString();
     }
 }

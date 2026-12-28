@@ -251,10 +251,13 @@ final class AlertSuppressionService
             return null;
         }
 
+        $startVal = $this->formatNativeTimestamp($reference);
+        $endVal = $this->formatNativeTimestamp($reference->copy()->addDays(max(1, $node->retention_days)));
+
         $scheduleId = (int) DB::table('alert_schedule')->insertGetId([
             'recurring' => 0,
-            'start' => $reference->toDateTimeString(),
-            'end' => $reference->copy()->addDays(max(1, $node->retention_days))->toDateTimeString(),
+            'start' => $startVal,
+            'end' => $endVal,
             'title' => sprintf('Proxy WAN Down: %s (%s)', $node->name, $node->site_code),
             'notes' => 'Auto-managed by librenms-proxy while branch WAN link is unreachable.',
             'behavior' => 1, // Skip alerts (LibreNMS MaintenanceBehavior::SKIP_ALERTS)
@@ -281,7 +284,7 @@ final class AlertSuppressionService
 
         DB::table('alert_schedule')
             ->where('schedule_id', $scheduleId)
-            ->update(['end' => $reference->toDateTimeString()]);
+            ->update(['end' => $this->formatNativeTimestamp($reference)]);
     }
 
     private function writeNativeEventlog(?int $deviceId, string $message, string $type, int $severity, CarbonInterface $timestamp): void
@@ -291,7 +294,7 @@ final class AlertSuppressionService
         }
 
         DB::table('eventlog')->insert([
-            'datetime' => $timestamp->toDateTimeString(),
+            'datetime' => $this->formatNativeTimestamp($timestamp),
             'device_id' => $deviceId ?? 0,
             'message' => $message,
             'type' => $type,
@@ -299,5 +302,14 @@ final class AlertSuppressionService
             'username' => 'librenms-proxy',
             'severity' => $severity,
         ]);
+    }
+
+    private function formatNativeTimestamp(CarbonInterface $timestamp): mixed
+    {
+        if (in_array(DB::getDriverName(), ['mysql', 'mariadb'], true)) {
+            return DB::raw(sprintf('FROM_UNIXTIME(%d)', $timestamp->getTimestamp()));
+        }
+
+        return $timestamp->toDateTimeString();
     }
 }

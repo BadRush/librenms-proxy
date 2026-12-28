@@ -218,6 +218,158 @@ final class PollerGroupSyncService
         $this->bumpManifestVersion($proxyId);
     }
 
+    /**
+     * Reconcile native LibreNMS `devices.poller_group` assignments against `proxy_device_maps`.
+     *
+     * Catches devices reassigned or removed via legacy `dbUpdate()`, REST API, CLI, or raw SQL
+     * that bypassed Eloquent `DeviceProxySyncObserver`, preventing unpolled-device gaps.
+     *
+     * @return array{synced: int, detached: int}
+     */
+    public function reconcileNativePollerGroups(?ProxyNode $onlyNode = null): array
+    {
+        if (! Schema::hasTable('devices') || ! Schema::hasColumn('devices', 'poller_group')) {
+            return ['synced' => 0, 'detached' => 0];
+        }
+
+        $nodes = $onlyNode !== null
+            ? ($onlyNode->poller_group_id !== null && $onlyNode->poller_group_id > 0 ? [$onlyNode] : [])
+            : ProxyNode::query()
+                ->whereNotNull('poller_group_id')
+                ->where('poller_group_id', '>', 0)
+                ->get()
+                ->all();
+
+        if ($nodes === []) {
+            return ['synced' => 0, 'detached' => 0];
+        }
+
+        /** @var array<int, ProxyNode> $groupToNode */
+        $groupToNode = [];
+        /** @var list<int> $nodeIds */
+        $nodeIds = [];
+        foreach ($nodes as $node) {
+            if ($node->poller_group_id !== null && $node->poller_group_id > 0) {
+                $groupToNode[(int) $node->poller_group_id] = $node;
+                $nodeIds[] = (int) $node->id;
+            }
+        }
+
+        if ($groupToNode === []) {
+            return ['synced' => 0, 'detached' => 0];
+        }
+
+        $candidateCols = [
+            'device_id',
+            'hostname',
+            'poller_group',
+            'overwrite_ip',
+            'disabled',
+            'port',
+            'snmpver',
+            'community',
+            'authlevel',
+            'authname',
+            'authpass',
+            'authalgo',
+            'cryptopass',
+            'cryptoalgo',
+        ];
+        $selectCols = ['device_id', 'hostname', 'poller_group'];
+        foreach ($candidateCols as $col) {
+            if (! in_array($col, $selectCols, true) && Schema::hasColumn('devices', $col)) {
+                $selectCols[] = $col;
+            }
+        }
+
+        $nativeDevices = DB::table('devices')
+            ->whereIn('poller_group', array_keys($groupToNode))
+            ->get($selectCols);
+
+        /** @var array<int, ProxyDeviceMap> $mapsByDeviceId */
+        $mapsByDeviceId = [];
+        $existingMaps = ProxyDeviceMap::query()
+            ->whereIn('proxy_node_id', $nodeIds)
+            ->whereNotNull('device_id')
+            ->get();
+        foreach ($existingMaps as $map) {
+            if ($map->device_id !== null) {
+                $mapsByDeviceId[(int) $map->device_id] = $map;
+            }
+        }
+
+        $seenDeviceIds = [];
+        $synced = 0;
+        $detached = 0;
+
+        foreach ($nativeDevices as $dev) {
+            $deviceId = (int) $dev->device_id;
+            $pollerGroup = (int) ($dev->poller_group ?? 0);
+            $hostname = trim((string) ($dev->hostname ?? ''));
+            if ($deviceId <= 0 || $hostname === '' || ! isset($groupToNode[$pollerGroup])) {
+                continue;
+            }
+
+            $seenDeviceIds[$deviceId] = true;
+            $targetNode = $groupToNode[$pollerGroup];
+            $overwriteIp = is_string($dev->overwrite_ip ?? null) ? trim($dev->overwrite_ip) : '';
+            $expectedIp = $overwriteIp !== '' ? $overwriteIp : $hostname;
+            $expectedEnabled = ! (bool) ($dev->disabled ?? false);
+
+            $existing = $mapsByDeviceId[$deviceId] ?? null;
+            $needsSync = $existing === null
+                || (int) $existing->proxy_node_id !== (int) $targetNode->id
+                || $existing->logical_hostname !== $hostname
+                || $existing->target_ip !== $expectedIp
+                || (bool) $existing->enabled !== $expectedEnabled;
+
+            if ($needsSync) {
+                $this->syncFromNativeDevice([
+                    'device_id' => $deviceId,
+                    'hostname' => $hostname,
+                    'overwrite_ip' => $overwriteIp !== '' ? $overwriteIp : null,
+                    'poller_group' => $pollerGroup,
+                    'port' => is_numeric($dev->port ?? null) ? (int) $dev->port : 161,
+                    'snmpver' => is_string($dev->snmpver ?? null) ? $dev->snmpver : 'v2c',
+                    'community' => is_string($dev->community ?? null) ? $dev->community : null,
+                    'authlevel' => is_string($dev->authlevel ?? null) ? $dev->authlevel : null,
+                    'authname' => is_string($dev->authname ?? null) ? $dev->authname : null,
+                    'authpass' => is_string($dev->authpass ?? null) ? $dev->authpass : null,
+                    'authalgo' => is_string($dev->authalgo ?? null) ? $dev->authalgo : null,
+                    'cryptopass' => is_string($dev->cryptopass ?? null) ? $dev->cryptopass : null,
+                    'cryptoalgo' => is_string($dev->cryptoalgo ?? null) ? $dev->cryptoalgo : null,
+                    'disabled' => ! $expectedEnabled,
+                ]);
+                $synced++;
+            }
+        }
+
+        foreach ($mapsByDeviceId as $deviceId => $map) {
+            if (isset($seenDeviceIds[$deviceId])) {
+                continue;
+            }
+
+            $currentGroup = DB::table('devices')->where('device_id', $deviceId)->value('poller_group');
+            $nodeGroup = null;
+            foreach ($nodes as $n) {
+                if ((int) $n->id === (int) $map->proxy_node_id) {
+                    $nodeGroup = $n->poller_group_id !== null ? (int) $n->poller_group_id : null;
+                    break;
+                }
+            }
+
+            if ($currentGroup === null || (int) $currentGroup !== $nodeGroup) {
+                $this->detachNativeDevice($deviceId);
+                $detached++;
+            }
+        }
+
+        return [
+            'synced' => $synced,
+            'detached' => $detached,
+        ];
+    }
+
     public function formatGroupName(ProxyNode $node): string
     {
         return sprintf('Proxy: %s (%s)', $node->name, $node->site_code);

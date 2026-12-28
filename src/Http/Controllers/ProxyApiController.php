@@ -14,6 +14,7 @@ use BadRush\Proxy\Services\AlertSuppressionService;
 use BadRush\Proxy\Services\HmacChainVerifier;
 use BadRush\Proxy\Services\LibreNmsNativeSyncService;
 use BadRush\Proxy\Services\ManifestCompiler;
+use BadRush\Proxy\Services\PollerGroupSyncService;
 use BadRush\Proxy\Services\ProxyQueueDrainService;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
@@ -27,6 +28,7 @@ final class ProxyApiController
         private readonly LibreNmsNativeSyncService $nativeSync,
         private readonly AlertSuppressionService $alertSuppression,
         private readonly ProxyQueueDrainService $queueDrain,
+        private readonly PollerGroupSyncService $pollerGroupSync,
     ) {}
 
     public function heartbeat(Request $request): JsonResponse
@@ -56,6 +58,10 @@ final class ProxyApiController
         ]);
 
         $recovered = $this->alertSuppression->markRecoveredIfOffline($node);
+        $reconciled = $this->pollerGroupSync->reconcileNativePollerGroups($node);
+        if ($reconciled['synced'] > 0 || $reconciled['detached'] > 0) {
+            $node->refresh();
+        }
 
         if ($skew['status'] === 'warn' || $skew['status'] === 'reject') {
             ProxyOfflineEvent::query()->create([

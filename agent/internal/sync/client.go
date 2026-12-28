@@ -172,7 +172,7 @@ func NewClientWithTLS(baseURL, proxyUUID, bearerToken, version string, queue *st
 		RateLimitJitterMax: 5 * time.Second,
 		HTTP: &http.Client{
 			Transport: transport,
-			Timeout:   15 * time.Second,
+			Timeout:   60 * time.Second,
 		},
 		Queue: queue,
 	}, nil

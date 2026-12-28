@@ -107,6 +107,7 @@ type BatchPayload struct {
 type DeviceSample struct {
 	LogicalHostname string            `json:"logical_hostname"`
 	Timestamp       int64             `json:"ts"`
+	PollDurationSec float64           `json:"poll_duration_sec,omitempty"`
 	ICMP            *ICMPSample       `json:"icmp,omitempty"`
 	System          *SystemSample     `json:"system,omitempty"`
 	Inventory       *InventoryInfo    `json:"inventory,omitempty"`
@@ -358,6 +359,7 @@ func (c *EdgeCollector) evaluateStateTransition(dev DeviceTarget, reachable bool
 }
 
 func (c *EdgeCollector) pollSingleDevice(ctx context.Context, dev DeviceTarget, now int64) (DeviceSample, bool) {
+	startedAt := time.Now()
 	sample := DeviceSample{
 		LogicalHostname: dev.LogicalHostname,
 		Timestamp:       now,
@@ -376,6 +378,7 @@ func (c *EdgeCollector) pollSingleDevice(ctx context.Context, dev DeviceTarget, 
 		} else {
 			sample.ICMP = &icmp
 			if icmp.Status == 0 {
+				sample.PollDurationSec = math.Round(time.Since(startedAt).Seconds()*100) / 100
 				return sample, false
 			}
 		}
@@ -386,6 +389,7 @@ func (c *EdgeCollector) pollSingleDevice(ctx context.Context, dev DeviceTarget, 
 		pollSNMP = c.pollSNMP
 	}
 	pollSNMP(dev, &sample)
+	sample.PollDurationSec = math.Round(time.Since(startedAt).Seconds()*100) / 100
 
 	if icmpLocalErr {
 		return sample, hasSNMPData(sample)

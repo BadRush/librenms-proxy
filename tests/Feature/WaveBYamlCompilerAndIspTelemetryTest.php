@@ -332,6 +332,326 @@ YAML);
         }
     }
 
+    public function test_mikrotik_gauge_table_skip_values_dynamic_descr_dedup_and_stale_sensor_pruning(): void
+    {
+        $this->createNativeIspTables();
+
+        // Write real LibreNMS 26.11 routeros.yaml multi-class mtxrGaugeTable + mtxrOpticalTable definitions
+        file_put_contents($this->yamlDir.'/os_discovery/routeros.yaml', <<<'YAML'
+modules:
+    sensors:
+        temperature:
+            data:
+                -
+                    oid: MIKROTIK-MIB::mtxrOpticalTable
+                    value: MIKROTIK-MIB::mtxrOpticalTemperature
+                    num_oid: '.1.3.6.1.4.1.14988.1.1.19.1.1.6.{{ $index }}'
+                    descr: MIKROTIK-MIB::mtxrOpticalName
+                    group: transceiver
+                    index: 'mtxrOpticalTemperature.{{ $index }}'
+                    skip_values:
+                        -
+                            oid: MIKROTIK-MIB::mtxrOpticalVendorSerial
+                            op: '=='
+                            value: ''
+                -
+                    oid: MIKROTIK-MIB::mtxrGaugeTable
+                    value: MIKROTIK-MIB::mtxrGaugeValue
+                    num_oid: '.1.3.6.1.4.1.14988.1.1.3.100.1.3.{{ $index }}'
+                    descr: MIKROTIK-MIB::mtxrGaugeName
+                    group: System
+                    index: 'mtxrGaugeTemperature.{{ $index }}'
+                    skip_values:
+                        -
+                            oid: MIKROTIK-MIB::mtxrGaugeUnit
+                            op: '!='
+                            value: 1
+                -
+                    oid: UNKNOWN-MIB::unresolvableMultiTable
+                    num_oid: '.1.3.6.1.4.1.99999.1.1.3.{{ $index }}'
+                    descr: 'Unsafe Unfiltered'
+                    skip_values:
+                        -
+                            oid: UNKNOWN-MIB::unknownTypeColumn
+                            op: '!='
+                            value: 1
+        fanspeed:
+            data:
+                -
+                    oid: MIKROTIK-MIB::mtxrGaugeTable
+                    value: MIKROTIK-MIB::mtxrGaugeValue
+                    num_oid: '.1.3.6.1.4.1.14988.1.1.3.100.1.3.{{ $index }}'
+                    descr: MIKROTIK-MIB::mtxrGaugeName
+                    group: System
+                    index: 'mtxrGuageFanspeed.{{ $index }}'
+                    skip_values:
+                        -
+                            oid: MIKROTIK-MIB::mtxrGaugeUnit
+                            op: '!='
+                            value: 2
+YAML);
+
+        try {
+            /** @var NativeYamlDiscoveryCompiler $compiler */
+            $compiler = $this->app->make(NativeYamlDiscoveryCompiler::class);
+            $agentPlan = $compiler->compileAgentWalkPlan('routeros');
+            $agentOids = array_column($agentPlan, 'oid');
+
+            // Must include primary OIDs + auxiliary label & filter columns
+            self::assertContains('.1.3.6.1.4.1.14988.1.1.3.100.1.3', $agentOids); // mtxrGaugeValue
+            self::assertContains('.1.3.6.1.4.1.14988.1.1.3.100.1.2', $agentOids); // mtxrGaugeName
+            self::assertContains('.1.3.6.1.4.1.14988.1.1.3.100.1.4', $agentOids); // mtxrGaugeUnit
+            self::assertContains('.1.3.6.1.4.1.14988.1.1.19.1.1.6', $agentOids);  // mtxrOpticalTemperature
+            self::assertContains('.1.3.6.1.4.1.14988.1.1.19.1.1.2', $agentOids);  // mtxrOpticalName
+            self::assertContains('.1.3.6.1.4.1.14988.1.1.19.1.1.12', $agentOids); // mtxrOpticalVendorSerial
+            // Must fail-closed and NOT emit rule with unresolvable skip_values OID
+            self::assertNotContains('.1.3.6.1.4.1.99999.1.1.3', $agentOids);
+            // Must deduplicate OIDs sent to the Go Agent
+            self::assertSame(count($agentOids), count(array_unique($agentOids)));
+
+            $node = ProxyNode::query()->create([
+                'proxy_uuid' => (string) Str::uuid(),
+                'name' => 'POP Bandung',
+                'site_code' => 'pop-bdg',
+                'tier' => 'full',
+                'token_hash' => hash('sha256', 'tok-bdg'),
+                'signing_secret' => 'sec-bdg',
+                'chain_generation' => 1,
+                'last_chain_hash' => ProxyNode::GENESIS_HASH,
+                'status' => 'online',
+            ]);
+
+            $devId = DB::table('devices')->insertGetId([
+                'hostname' => 'bdg-ccr2116',
+                'os' => 'routeros',
+                'poller_group' => 5,
+            ]);
+
+            // Seed pre-existing Master-discovered native sensors + bogus polluted v0.8.0 rows
+            $masterCpuId = DB::table('sensors')->insertGetId([
+                'device_id' => $devId,
+                'sensor_class' => 'temperature',
+                'sensor_type' => 'routeros',
+                'sensor_index' => 'mtxrGaugeTemperature.17',
+                'sensor_oid' => '.1.3.6.1.4.1.14988.1.1.3.100.1.3.17',
+                'sensor_descr' => 'cpu-temperature',
+                'group' => 'System',
+                'sensor_current' => 58.0,
+            ]);
+            $masterFan1Id = DB::table('sensors')->insertGetId([
+                'device_id' => $devId,
+                'sensor_class' => 'fanspeed',
+                'sensor_type' => 'routeros',
+                'sensor_index' => 'mtxrGuageFanspeed.7001',
+                'sensor_oid' => '.1.3.6.1.4.1.14988.1.1.3.100.1.3.7001',
+                'sensor_descr' => 'fan1-speed',
+                'group' => 'System',
+                'sensor_current' => 2400.0,
+            ]);
+            // Bogus polluted rows previously inserted by v0.8.0 (must be auto-pruned!)
+            DB::table('sensors')->insert([
+                [
+                    'device_id' => $devId,
+                    'sensor_class' => 'temperature',
+                    'sensor_type' => 'routeros',
+                    'sensor_index' => '17',
+                    'sensor_oid' => '.1.3.6.1.4.1.14988.1.1.3.100.1.3.17',
+                    'sensor_descr' => 'Temperature 17',
+                    'group' => null,
+                    'sensor_current' => 59.0,
+                ],
+                [
+                    'device_id' => $devId,
+                    'sensor_class' => 'temperature',
+                    'sensor_type' => 'routeros',
+                    'sensor_index' => '7001',
+                    'sensor_oid' => '.1.3.6.1.4.1.14988.1.1.3.100.1.3.7001',
+                    'sensor_descr' => 'Temperature 7001',
+                    'group' => null,
+                    'sensor_current' => 2460.0,
+                ],
+                [
+                    'device_id' => $devId,
+                    'sensor_class' => 'fanspeed',
+                    'sensor_type' => 'routeros',
+                    'sensor_index' => '17',
+                    'sensor_oid' => '.1.3.6.1.4.1.14988.1.1.3.100.1.3.17',
+                    'sensor_descr' => 'Fanspeed 17',
+                    'group' => null,
+                    'sensor_current' => 59.0,
+                ],
+                [
+                    'device_id' => $devId,
+                    'sensor_class' => 'fanspeed',
+                    'sensor_type' => 'routeros',
+                    'sensor_index' => '7401',
+                    'sensor_oid' => '.1.3.6.1.4.1.14988.1.1.3.100.1.3.7401',
+                    'sensor_descr' => 'Fanspeed 7401',
+                    'group' => null,
+                    'sensor_current' => 0.0,
+                ],
+            ]);
+
+            $map = ProxyDeviceMap::query()->create([
+                'proxy_node_id' => $node->id,
+                'device_id' => $devId,
+                'logical_hostname' => 'bdg-ccr2116',
+                'target_ip' => '10.20.0.1',
+                'detected_os' => 'routeros',
+            ]);
+
+            /** @var ReverseSnmpRelayService $relay */
+            $relay = $this->app->make(ReverseSnmpRelayService::class);
+            $job = $relay->enqueueForDevice($map, 'manual');
+            $claimed = $relay->claimNextJob($node);
+            self::assertNotNull($claimed);
+            self::assertContains('.1.3.6.1.4.1.14988.1.1.3.100.1.4', array_column($claimed['walk_plan'], 'oid'));
+
+            $relay->applyResult($node, $job, [
+                'status' => 'ok',
+                'system' => ['sys_object_id' => '.1.3.6.1.4.1.14988.1', 'sys_descr' => 'RouterOS CCR2116-12G-4S+'],
+                'walk_results' => [
+                    '.1.3.6.1.4.1.14988.1.1.3.100.1.2' => [
+                        ['oid' => '.1.3.6.1.4.1.14988.1.1.3.100.1.2.17', 'index' => '17', 'value' => 'cpu-temperature'],
+                        ['oid' => '.1.3.6.1.4.1.14988.1.1.3.100.1.2.54', 'index' => '54', 'value' => 'psu1-state'],
+                        ['oid' => '.1.3.6.1.4.1.14988.1.1.3.100.1.2.7001', 'index' => '7001', 'value' => 'fan1-speed'],
+                        ['oid' => '.1.3.6.1.4.1.14988.1.1.3.100.1.2.7002', 'index' => '7002', 'value' => 'fan2-speed'],
+                        ['oid' => '.1.3.6.1.4.1.14988.1.1.3.100.1.2.7101', 'index' => '7101', 'value' => 'board-temperature1'],
+                        ['oid' => '.1.3.6.1.4.1.14988.1.1.3.100.1.2.7102', 'index' => '7102', 'value' => 'board-temperature2'],
+                        ['oid' => '.1.3.6.1.4.1.14988.1.1.3.100.1.2.7401', 'index' => '7401', 'value' => 'psu2-state'],
+                    ],
+                    '.1.3.6.1.4.1.14988.1.1.3.100.1.3' => [
+                        ['oid' => '.1.3.6.1.4.1.14988.1.1.3.100.1.3.17', 'index' => '17', 'value' => 59],
+                        ['oid' => '.1.3.6.1.4.1.14988.1.1.3.100.1.3.54', 'index' => '54', 'value' => 0],
+                        ['oid' => '.1.3.6.1.4.1.14988.1.1.3.100.1.3.7001', 'index' => '7001', 'value' => 2460],
+                        ['oid' => '.1.3.6.1.4.1.14988.1.1.3.100.1.3.7002', 'index' => '7002', 'value' => 2460],
+                        ['oid' => '.1.3.6.1.4.1.14988.1.1.3.100.1.3.7101', 'index' => '7101', 'value' => 40],
+                        ['oid' => '.1.3.6.1.4.1.14988.1.1.3.100.1.3.7102', 'index' => '7102', 'value' => 53],
+                        ['oid' => '.1.3.6.1.4.1.14988.1.1.3.100.1.3.7401', 'index' => '7401', 'value' => 0],
+                    ],
+                    '.1.3.6.1.4.1.14988.1.1.3.100.1.4' => [
+                        ['oid' => '.1.3.6.1.4.1.14988.1.1.3.100.1.4.17', 'index' => '17', 'value' => 1],   // celsius
+                        ['oid' => '.1.3.6.1.4.1.14988.1.1.3.100.1.4.54', 'index' => '54', 'value' => 6],   // status
+                        ['oid' => '.1.3.6.1.4.1.14988.1.1.3.100.1.4.7001', 'index' => '7001', 'value' => 2], // rpm
+                        ['oid' => '.1.3.6.1.4.1.14988.1.1.3.100.1.4.7002', 'index' => '7002', 'value' => 2], // rpm
+                        ['oid' => '.1.3.6.1.4.1.14988.1.1.3.100.1.4.7101', 'index' => '7101', 'value' => 1], // celsius
+                        ['oid' => '.1.3.6.1.4.1.14988.1.1.3.100.1.4.7102', 'index' => '7102', 'value' => 1], // celsius
+                        ['oid' => '.1.3.6.1.4.1.14988.1.1.3.100.1.4.7401', 'index' => '7401', 'value' => 6], // status
+                    ],
+                    '.1.3.6.1.4.1.14988.1.1.19.1.1.2' => [
+                        ['oid' => '.1.3.6.1.4.1.14988.1.1.19.1.1.2.1', 'index' => '1', 'value' => 'sfp-sfpplus1'],
+                        ['oid' => '.1.3.6.1.4.1.14988.1.1.19.1.1.2.2', 'index' => '2', 'value' => 'sfp-sfpplus2'],
+                    ],
+                    '.1.3.6.1.4.1.14988.1.1.19.1.1.6' => [
+                        ['oid' => '.1.3.6.1.4.1.14988.1.1.19.1.1.6.1', 'index' => '1', 'value' => 45],
+                        ['oid' => '.1.3.6.1.4.1.14988.1.1.19.1.1.6.2', 'index' => '2', 'value' => 0],
+                    ],
+                    '.1.3.6.1.4.1.14988.1.1.19.1.1.12' => [
+                        ['oid' => '.1.3.6.1.4.1.14988.1.1.19.1.1.12.1', 'index' => '1', 'value' => 'SFP-SN-001'],
+                        ['oid' => '.1.3.6.1.4.1.14988.1.1.19.1.1.12.2', 'index' => '2', 'value' => ''],
+                    ],
+                ],
+            ]);
+
+            $temps = DB::table('sensors')->where('device_id', $devId)->where('sensor_class', 'temperature')->orderBy('sensor_descr')->get();
+            $fans = DB::table('sensors')->where('device_id', $devId)->where('sensor_class', 'fanspeed')->orderBy('sensor_descr')->get();
+
+            // Exact clean temperatures: board-temperature1, board-temperature2, cpu-temperature, sfp-sfpplus1 (empty sfp-sfpplus2 skipped!)
+            self::assertSame(
+                ['board-temperature1', 'board-temperature2', 'cpu-temperature', 'sfp-sfpplus1'],
+                $temps->pluck('sensor_descr')->all(),
+            );
+            // Exact clean fanspeeds: fan1-speed, fan2-speed (zero Temperature/Fanspeed 17/7001/7401!)
+            self::assertSame(
+                ['fan1-speed', 'fan2-speed'],
+                $fans->pluck('sensor_descr')->all(),
+            );
+
+            // Original Master sensor_ids preserved (zero duplication, RRD history preserved!)
+            self::assertSame($masterCpuId, (int) $temps->firstWhere('sensor_descr', 'cpu-temperature')->sensor_id);
+            self::assertSame('System', $temps->firstWhere('sensor_descr', 'cpu-temperature')->group);
+            self::assertSame('transceiver', $temps->firstWhere('sensor_descr', 'sfp-sfpplus1')->group);
+            self::assertSame($masterFan1Id, (int) $fans->firstWhere('sensor_descr', 'fan1-speed')->sensor_id);
+            self::assertSame('System', $fans->firstWhere('sensor_descr', 'fan1-speed')->group);
+        } finally {
+            $this->dropNativeIspTables();
+        }
+    }
+
+    public function test_multi_vendor_subindex_descr_and_instance_suffixed_oid_isolation(): void
+    {
+        // Covers Juniper/Aruba multi-lane DOM `{{ IF-MIB::ifName:0 }} Lane {{ $subindex1 }}`
+        // AND MikroTik SwOS instance-suffixed OIDs (`mtxrGaugeTable.1.3.52` vs `.1.3.7201`).
+        file_put_contents($this->yamlDir.'/os_discovery/multivendor.yaml', <<<'YAML'
+modules:
+    sensors:
+        dbm:
+            data:
+                -
+                    oid: JNX-DOM-MIB::jnxDomCurrentModuleLaneTable
+                    num_oid: '.1.3.6.1.4.1.2636.3.60.1.2.1.1.6.{{ $index }}'
+                    descr: '{{ IF-MIB::ifName:0 }} Lane {{ $subindex1 }} Rx'
+                    group: transceiver
+                    divisor: 100
+        temperature:
+            data:
+                -
+                    oid: MIKROTIK-MIB::mtxrGaugeTable.1.3.52
+                    value: MIKROTIK-MIB::mtxrGaugeValue
+                    num_oid: '.1.3.6.1.4.1.14988.1.1.3.100.1.3.{{ $index }}'
+                    descr: 'CPU Temperature'
+                    group: System
+        voltage:
+            data:
+                -
+                    oid: MIKROTIK-MIB::mtxrGaugeTable.1.3.7201
+                    value: MIKROTIK-MIB::mtxrGaugeValue
+                    num_oid: '.1.3.6.1.4.1.14988.1.1.3.100.1.3.{{ $index }}'
+                    descr: 'PSU1 Voltage'
+                    group: System
+                    divisor: 100
+YAML);
+
+        /** @var NativeYamlDiscoveryCompiler $compiler */
+        $compiler = $this->app->make(NativeYamlDiscoveryCompiler::class);
+        $plan = $compiler->compileWalkPlan('multivendor');
+        $agentPlan = $compiler->compileAgentWalkPlan('multivendor');
+        self::assertCount(3, $plan);
+        self::assertContains('.1.3.6.1.2.1.31.1.1.1.1', array_column($agentPlan, 'oid')); // IF-MIB::ifName
+
+        $eval = $compiler->evaluateGenericWalks('multivendor', $plan, [
+            '.1.3.6.1.2.1.31.1.1.1.1' => [
+                ['oid' => '.1.3.6.1.2.1.31.1.1.1.1.501', 'index' => '501', 'value' => 'et-0/0/0'],
+            ],
+            '.1.3.6.1.4.1.2636.3.60.1.2.1.1.6' => [
+                ['oid' => '.1.3.6.1.4.1.2636.3.60.1.2.1.1.6.501.0', 'index' => '501.0', 'value' => -320],
+                ['oid' => '.1.3.6.1.4.1.2636.3.60.1.2.1.1.6.501.1', 'index' => '501.1', 'value' => -340],
+            ],
+            '.1.3.6.1.4.1.14988.1.1.3.100.1.3' => [
+                ['oid' => '.1.3.6.1.4.1.14988.1.1.3.100.1.3.52', 'index' => '52', 'value' => 48],
+                ['oid' => '.1.3.6.1.4.1.14988.1.1.3.100.1.3.7201', 'index' => '7201', 'value' => 2410],
+            ],
+        ]);
+
+        $byClass = [];
+        foreach ($eval['sensors'] as $s) {
+            $byClass[$s['class']][] = $s;
+        }
+
+        // Juniper multi-lane DOM resolves `et-0/0/0 Lane 0 Rx` and `et-0/0/0 Lane 1 Rx`
+        self::assertCount(2, $byClass['dbm']);
+        self::assertSame('et-0/0/0 Lane 0 Rx', $byClass['dbm'][0]['descr']);
+        self::assertSame('et-0/0/0 Lane 1 Rx', $byClass['dbm'][1]['descr']);
+
+        // SwOS instance-suffixed OIDs strictly isolate index 52 (temperature) vs index 7201 (voltage)
+        self::assertCount(1, $byClass['temperature']);
+        self::assertSame('52', $byClass['temperature'][0]['index']);
+        self::assertSame(48.0, $byClass['temperature'][0]['current']);
+        self::assertCount(1, $byClass['voltage']);
+        self::assertSame('7201', $byClass['voltage'][0]['index']);
+        self::assertSame(24.1, $byClass['voltage'][0]['current']);
+    }
+
     private function createNativeIspTables(): void
     {
         Schema::create('devices', function (Blueprint $table): void {
@@ -385,6 +705,7 @@ YAML);
             $table->string('sensor_index', 64);
             $table->string('sensor_oid', 255);
             $table->string('sensor_descr', 255)->default('');
+            $table->string('group', 255)->nullable();
             $table->double('sensor_current')->default(0);
             $table->integer('sensor_divisor')->default(1);
             $table->integer('sensor_multiplier')->default(1);
