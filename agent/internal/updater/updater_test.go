@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"testing"
+	"time"
 )
 
 func TestNeedsUpdateSemverComparison(t *testing.T) {
@@ -168,5 +169,115 @@ func TestApplyUpdateUsesCentralMirrorFirstWith180sClientTimeout(t *testing.T) {
 	got, _ := os.ReadFile(activeBin)
 	if string(got) != string(newContent) {
 		t.Fatalf("expected binary %q, got %q", newContent, got)
+	}
+}
+
+func TestPendingUpdateConfirmAndCrashLoopRollbackLifecycle(t *testing.T) {
+	dir := t.TempDir()
+	activeBin := filepath.Join(dir, "librenms-proxy-agent")
+	prevBin := activeBin + ".prev"
+	if err := os.WriteFile(prevBin, []byte("old-v0.8.2"), 0o755); err != nil {
+		t.Fatalf("write prev binary: %v", err)
+	}
+	if err := os.WriteFile(activeBin, []byte("new-v0.9.0"), 0o755); err != nil {
+		t.Fatalf("write active binary: %v", err)
+	}
+
+	// Simulate pending marker created by ApplyUpdate
+	if err := writeJSONAtomic(PendingPath(activeBin), PendingUpdate{
+		FromVersion: "0.8.2",
+		ToVersion:   "0.9.0",
+		SwappedAt:   time.Now().Unix(),
+		Attempts:    0,
+	}); err != nil {
+		t.Fatalf("write pending marker: %v", err)
+	}
+
+	// First startup: Attempts 0 -> 1, should arm watchdog without rolling back
+	pending, rolledBack, err := CheckPendingOnStartup(activeBin, "0.9.0")
+	if err != nil || rolledBack || pending == nil || pending.Attempts != 1 {
+		t.Fatalf("expected first boot Attempts=1 no rollback, got pending=%+v rolledBack=%v err=%v", pending, rolledBack, err)
+	}
+
+	// Healthy heartbeat confirms update -> removes .pending.json and saves `succeeded` .event.json
+	ev, err := ConfirmPendingUpdate(activeBin)
+	if err != nil || ev == nil || ev.Status != "succeeded" || ev.FromVersion != "0.8.2" || ev.ToVersion != "0.9.0" {
+		t.Fatalf("expected succeeded confirmation event, got ev=%+v err=%v", ev, err)
+	}
+	if _, statErr := os.Stat(PendingPath(activeBin)); !os.IsNotExist(statErr) {
+		t.Fatalf("expected pending marker to be removed after confirmation")
+	}
+	loaded := LoadPendingEvent(activeBin)
+	if loaded == nil || loaded.Status != "succeeded" {
+		t.Fatalf("expected persisted succeeded event, got %+v", loaded)
+	}
+	ClearPendingEvent(activeBin)
+	if LoadPendingEvent(activeBin) != nil {
+		t.Fatalf("expected pending event to be cleared")
+	}
+
+	// Now simulate crash loop: pending marker at Attempts=1 -> second startup triggers automatic rollback
+	if err := writeJSONAtomic(PendingPath(activeBin), PendingUpdate{
+		FromVersion: "0.8.2",
+		ToVersion:   "0.9.0",
+		SwappedAt:   time.Now().Unix(),
+		Attempts:    1,
+	}); err != nil {
+		t.Fatalf("write crash-loop pending marker: %v", err)
+	}
+
+	_, rolledBack, err = CheckPendingOnStartup(activeBin, "0.9.0")
+	if err != nil || !rolledBack {
+		t.Fatalf("expected automatic rollback on second unconfirmed boot, got rolledBack=%v err=%v", rolledBack, err)
+	}
+	gotBin, _ := os.ReadFile(activeBin)
+	if string(gotBin) != "old-v0.8.2" {
+		t.Fatalf("expected restored old-v0.8.2 binary, got %q", gotBin)
+	}
+	rbEvent := LoadPendingEvent(activeBin)
+	if rbEvent == nil || rbEvent.Status != "rolled_back" || rbEvent.Reason != "startup_crash_loop" {
+		t.Fatalf("expected rolled_back event with startup_crash_loop reason, got %+v", rbEvent)
+	}
+}
+
+func TestRollbackPendingUpdateTimeoutAndJitterCancellation(t *testing.T) {
+	dir := t.TempDir()
+	activeBin := filepath.Join(dir, "librenms-proxy-agent")
+	if err := os.WriteFile(activeBin+".prev", []byte("good-v0.8.2"), 0o755); err != nil {
+		t.Fatalf("write prev: %v", err)
+	}
+	if err := os.WriteFile(activeBin, []byte("bad-v0.9.0"), 0o755); err != nil {
+		t.Fatalf("write active: %v", err)
+	}
+	_ = writeJSONAtomic(PendingPath(activeBin), PendingUpdate{
+		FromVersion: "0.8.2",
+		ToVersion:   "0.9.0",
+		SwappedAt:   time.Now().Unix(),
+		Attempts:    1,
+	})
+
+	if err := RollbackPendingUpdate(activeBin, "heartbeat_timeout_60s"); err != nil {
+		t.Fatalf("RollbackPendingUpdate failed: %v", err)
+	}
+	got, _ := os.ReadFile(activeBin)
+	if string(got) != "good-v0.8.2" {
+		t.Fatalf("expected good-v0.8.2 after timeout rollback, got %q", got)
+	}
+	ev := LoadPendingEvent(activeBin)
+	if ev == nil || ev.Status != "rolled_back" || ev.Reason != "heartbeat_timeout_60s" {
+		t.Fatalf("expected timeout rollback event, got %+v", ev)
+	}
+
+	// Verify staggered jitter cancels immediately when context is cancelled
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	updated, err := ApplyUpdate(ctx, Config{
+		Enabled:        true,
+		BinaryPath:     activeBin,
+		CurrentVersion: "0.8.2",
+		JitterMax:      10 * time.Second,
+	}, "0.9.0", "")
+	if updated || !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled during jitter, got updated=%v err=%v", updated, err)
 	}
 }

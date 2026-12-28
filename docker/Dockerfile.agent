@@ -13,10 +13,13 @@ RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} \
 FROM alpine:3.21
 RUN apk add --no-cache ca-certificates iputils-ping tzdata \
     && adduser -D -u 10001 proxyagent \
-    && mkdir -p /var/lib/librenms-proxy \
-    && chown proxyagent:proxyagent /var/lib/librenms-proxy
+    && mkdir -p /var/lib/librenms-proxy/bin \
+    && chown -R proxyagent:proxyagent /var/lib/librenms-proxy
 
 COPY --from=builder /out/librenms-proxy-agent /usr/local/bin/librenms-proxy-agent
+COPY docker/entrypoint-agent.sh /usr/local/bin/entrypoint.sh
+RUN chmod 0755 /usr/local/bin/librenms-proxy-agent /usr/local/bin/entrypoint.sh
+
 USER proxyagent
 VOLUME ["/var/lib/librenms-proxy"]
-ENTRYPOINT ["/usr/local/bin/librenms-proxy-agent"]
+ENTRYPOINT ["/usr/local/bin/entrypoint.sh"]

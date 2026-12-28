@@ -11,6 +11,7 @@ use BadRush\Proxy\Models\ProxyIngestBatch;
 use BadRush\Proxy\Models\ProxyNode;
 use BadRush\Proxy\Models\ProxyOfflineEvent;
 use BadRush\Proxy\Services\AlertSuppressionService;
+use BadRush\Proxy\Services\FleetUpdatePolicyService;
 use BadRush\Proxy\Services\HmacChainVerifier;
 use BadRush\Proxy\Services\LibreNmsNativeSyncService;
 use BadRush\Proxy\Services\ManifestCompiler;
@@ -29,6 +30,7 @@ final class ProxyApiController
         private readonly AlertSuppressionService $alertSuppression,
         private readonly ProxyQueueDrainService $queueDrain,
         private readonly PollerGroupSyncService $pollerGroupSync,
+        private readonly FleetUpdatePolicyService $fleetUpdatePolicy,
     ) {}
 
     public function heartbeat(Request $request): JsonResponse
@@ -38,6 +40,11 @@ final class ProxyApiController
             'queued_batches' => ['nullable', 'integer', 'min:0', 'max:4294967295'],
             'sqlite_bytes' => ['nullable', 'integer', 'min:0'],
             'agent_version' => ['nullable', 'string', 'max:32'],
+            'update_event' => ['nullable', 'array'],
+            'update_event.status' => ['required_with:update_event', 'in:succeeded,rolled_back'],
+            'update_event.from_version' => ['nullable', 'string', 'max:32'],
+            'update_event.to_version' => ['nullable', 'string', 'max:32'],
+            'update_event.reason' => ['nullable', 'string', 'max:255'],
         ]);
 
         $node = $this->resolveNode($request);
@@ -78,6 +85,20 @@ final class ProxyApiController
             ]);
         }
 
+        if (is_array($validated['update_event'] ?? null)) {
+            /** @var array<string, mixed> $updateEvent */
+            $updateEvent = $validated['update_event'];
+            $this->alertSuppression->recordAgentUpdateEvent(
+                $node,
+                (string) $updateEvent['status'],
+                (string) ($updateEvent['from_version'] ?? ''),
+                (string) ($updateEvent['to_version'] ?? ''),
+                is_string($updateEvent['reason'] ?? null) ? $updateEvent['reason'] : null,
+            );
+        }
+
+        $targetUpdate = $this->fleetUpdatePolicy->resolveTargetForNode($node);
+
         return response()->json([
             'status' => 'ok',
             'server_epoch' => time(),
@@ -88,8 +109,8 @@ final class ProxyApiController
             'manifest_version' => $node->manifest_version,
             'last_acked_seq' => $node->last_acked_seq,
             'last_chain_hash' => $node->last_chain_hash,
-            'target_agent_version' => trim((string) config('librenms-proxy.auto_update_target_version', '')),
-            'target_agent_sha256' => trim((string) config('librenms-proxy.auto_update_target_sha256', '')),
+            'target_agent_version' => $targetUpdate['version'],
+            'target_agent_sha256' => $targetUpdate['sha256'],
         ]);
     }
 

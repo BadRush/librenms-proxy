@@ -14,6 +14,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/BadRush/librenms-proxy/agent/internal/crypto"
@@ -21,6 +22,7 @@ import (
 	"github.com/BadRush/librenms-proxy/agent/internal/relay"
 	"github.com/BadRush/librenms-proxy/agent/internal/scanner"
 	"github.com/BadRush/librenms-proxy/agent/internal/storage"
+	"github.com/BadRush/librenms-proxy/agent/internal/updater"
 )
 
 // Client manages outbound-only HTTPS/TLS 1.3 communication with Central LibreNMS Plugin API.
@@ -35,10 +37,20 @@ type Client struct {
 	RateLimitJitterMax time.Duration
 	OnRateLimited      func()
 	OnQuarantined      func(seq uint64, reason string)
+	OnUpdateEventSent  func()
 	HTTP               *http.Client
 	Queue              *storage.Queue
 
-	wasOffline bool
+	wasOffline     bool
+	updateEventMu  sync.Mutex
+	pendingUpdateE *updater.UpdateEvent
+}
+
+// SetPendingUpdateEvent attaches a self-update outcome to be delivered on the next Heartbeat.
+func (c *Client) SetPendingUpdateEvent(ev *updater.UpdateEvent) {
+	c.updateEventMu.Lock()
+	c.pendingUpdateE = ev
+	c.updateEventMu.Unlock()
 }
 
 type pushOutcome struct {
@@ -180,12 +192,21 @@ func NewClientWithTLS(baseURL, proxyUUID, bearerToken, version string, queue *st
 
 func (c *Client) Heartbeat(ctx context.Context) (*HeartbeatResponse, error) {
 	queued, _ := c.Queue.Count(ctx)
-	body, err := json.Marshal(map[string]any{
+	payload := map[string]any{
 		"agent_epoch":    time.Now().Unix(),
 		"queued_batches": queued,
 		"sqlite_bytes":   c.Queue.SizeBytes(),
 		"agent_version":  c.AgentVersion,
-	})
+	}
+
+	c.updateEventMu.Lock()
+	sentEvent := c.pendingUpdateE
+	c.updateEventMu.Unlock()
+	if sentEvent != nil {
+		payload["update_event"] = sentEvent
+	}
+
+	body, err := json.Marshal(payload)
 	if err != nil {
 		return nil, err
 	}
@@ -212,6 +233,19 @@ func (c *Client) Heartbeat(ctx context.Context) (*HeartbeatResponse, error) {
 	var hb HeartbeatResponse
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&hb); err != nil {
 		return nil, err
+	}
+
+	if sentEvent != nil {
+		cleared := false
+		c.updateEventMu.Lock()
+		if c.pendingUpdateE == sentEvent {
+			c.pendingUpdateE = nil
+			cleared = true
+		}
+		c.updateEventMu.Unlock()
+		if cleared && c.OnUpdateEventSent != nil {
+			c.OnUpdateEventSent()
+		}
 	}
 
 	// Automatically synchronize local chain_generation if Central admin triggered Re-sync Proxy

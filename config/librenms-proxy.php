@@ -90,7 +90,7 @@ return [
     */
     'agent_binary_dir' => env('LIBRENMS_PROXY_AGENT_BINARY_DIR'),
     'agent_docker_image' => env('LIBRENMS_PROXY_AGENT_IMAGE', 'ghcr.io/badrush/librenms-proxy-agent:latest'),
-    'recommended_agent_version' => env('LIBRENMS_PROXY_RECOMMENDED_AGENT_VERSION', '0.8.2'),
+    'recommended_agent_version' => env('LIBRENMS_PROXY_RECOMMENDED_AGENT_VERSION', '0.9.0'),
     // Opt-in remote self-update target announced on /heartbeat (empty = disabled)
     'auto_update_target_version' => env('LIBRENMS_PROXY_AUTO_UPDATE_TARGET_VERSION', ''),
     'auto_update_target_sha256' => env('LIBRENMS_PROXY_AUTO_UPDATE_TARGET_SHA256', ''),

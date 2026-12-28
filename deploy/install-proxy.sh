@@ -213,6 +213,7 @@ Group=${SERVICE_GROUP}
 Environment=LIBRENMS_PROXY_RETENTION_DAYS=14
 Environment=LIBRENMS_PROXY_MAX_DISK_MB=1024
 Environment=LIBRENMS_PROXY_WORKERS=0
+Environment=LIBRENMS_PROXY_AUTO_UPDATE=true
 EnvironmentFile=/etc/librenms-proxy/agent.env
 ExecStart=${BIN_PATH} \\
     --db /var/lib/librenms-proxy/buffer.db \\

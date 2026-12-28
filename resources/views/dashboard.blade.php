@@ -49,6 +49,7 @@ LIBRENMS_PROXY_SIGNING_SECRET={{ $prov['signing_secret'] }}
 LIBRENMS_PROXY_RETENTION_DAYS={{ $prov['retention_days'] }}
 LIBRENMS_PROXY_MAX_DISK_MB={{ $prov['max_disk_mb'] }}
 LIBRENMS_PROXY_WORKERS=0
+LIBRENMS_PROXY_AUTO_UPDATE=true
 EOF
 sudo chmod 600 /etc/librenms-proxy/agent.env
 (command -v curl >/dev/null 2>&1 && curl -fsSL {{ $centralUrl }}/api/proxy/v1/install.sh || wget -qO- {{ $centralUrl }}/api/proxy/v1/install.sh) | sudo sh</pre>
@@ -62,6 +63,7 @@ LIBRENMS_PROXY_TOKEN={{ $prov['bearer_token'] }}
 LIBRENMS_PROXY_SIGNING_SECRET={{ $prov['signing_secret'] }}
 LIBRENMS_PROXY_RETENTION_DAYS={{ $prov['retention_days'] }}
 LIBRENMS_PROXY_MAX_DISK_MB={{ $prov['max_disk_mb'] }}
+LIBRENMS_PROXY_AUTO_UPDATE=true
 EOF
 chmod 600 .env
 cat &gt; compose.yaml &lt;&lt;'EOF'
@@ -264,18 +266,30 @@ LIBRENMS_PROXY_TOKEN={{ $rot['bearer_token'] }}</pre>
                             <th>Poll / Retention</th>
                             <th>Status</th>
                             <th>Last Seen</th>
+                            <th>Auto-Update</th>
                             <th>Actions</th>
                         </tr>
                     </thead>
                     <tbody>
                         @forelse ($nodes as $node)
+                            @php
+                                $nodePolicy = $node->update_policy ?: 'auto';
+                                $nodeTarget = $nodeUpdateTargets[$node->id]['version'] ?? '';
+                                $isUpdatingToTarget = $nodeTarget !== '' && $node->isAgentOutdated($nodeTarget);
+                            @endphp
                             <tr>
                                 <td>
                                     <strong>{{ $node->name }}</strong> <span class="text-muted">{{ $node->site_code }}</span>
                                     @if ($node->agent_version)
                                         <br><small class="text-muted">v{{ ltrim($node->agent_version, 'vV') }}</small>
-                                        @if ($node->isAgentOutdated($recommendedAgentVersion))
-                                            <span class="label label-warning" title="Recommended: v{{ ltrim($recommendedAgentVersion, 'vV') }}">Update available</span>
+                                        @if ($nodePolicy === 'paused' && $node->isAgentOutdated($recommendedAgentVersion))
+                                            <span class="label label-default">Manual only</span>
+                                        @elseif ($isUpdatingToTarget)
+                                            <span class="label label-info">Updating to v{{ ltrim($nodeTarget, 'vV') }}...</span>
+                                        @elseif ($node->isAgentOutdated($recommendedAgentVersion))
+                                            <span class="label label-warning" title="Latest plugin: v{{ ltrim($recommendedAgentVersion, 'vV') }}">Update available</span>
+                                        @else
+                                            <span class="label label-success">Up to date</span>
                                         @endif
                                     @endif
                                 </td>
@@ -292,6 +306,17 @@ LIBRENMS_PROXY_TOKEN={{ $rot['bearer_token'] }}</pre>
                                     @endif
                                 </td>
                                 <td>{{ $node->last_heartbeat_at ? $node->last_heartbeat_at->diffForHumans() : 'Never' }}</td>
+                                <td>
+                                    <form method="post" action="{{ route('librenms-proxy.nodes.update-policy', $node) }}" style="margin: 0; min-width: 148px;">
+                                        @csrf
+                                        @method('PATCH')
+                                        <select name="update_policy" class="form-control input-sm" onchange="this.form.submit()" aria-label="Auto-update policy for {{ $node->site_code }}">
+                                            <option value="canary" @if ($nodePolicy === 'canary') selected @endif>Test First (Canary)</option>
+                                            <option value="auto" @if ($nodePolicy === 'auto') selected @endif>Auto</option>
+                                            <option value="paused" @if ($nodePolicy === 'paused') selected @endif>Off (Manual)</option>
+                                        </select>
+                                    </form>
+                                </td>
                                 <td>
                                     <form method="post" action="{{ route('librenms-proxy.nodes.discover', $node) }}" style="display:inline-block;">
                                         @csrf
@@ -314,7 +339,7 @@ LIBRENMS_PROXY_TOKEN={{ $rot['bearer_token'] }}</pre>
                                 </td>
                             </tr>
                         @empty
-                            <tr><td colspan="7" class="text-muted text-center">No proxies configured yet.</td></tr>
+                            <tr><td colspan="8" class="text-muted text-center">No proxies configured yet.</td></tr>
                         @endforelse
                     </tbody>
                 </table>
@@ -554,6 +579,80 @@ LIBRENMS_PROXY_TOKEN={{ $rot['bearer_token'] }}</pre>
 
     {{-- TAB 5: SETTINGS --}}
     @if ($activeTab === 'settings')
+        @php
+            $policyMode = $fleetPolicy['mode'] ?? 'paused';
+            $effectiveVer = $fleetPolicy['effective_version'] ?? '';
+            $policyBadgeClass = match ($policyMode) {
+                'follow_plugin' => 'label-success',
+                'canary' => 'label-info',
+                'pinned' => 'label-warning',
+                default => 'label-default',
+            };
+            $policyBadgeText = match ($policyMode) {
+                'follow_plugin' => 'Auto (v'.$effectiveVer.')',
+                'canary' => 'Test Group Only (v'.$effectiveVer.')',
+                'pinned' => 'Pinned (v'.$effectiveVer.')',
+                default => 'Off (Manual)',
+            };
+        @endphp
+        <div class="panel panel-default" style="margin-bottom: 15px;">
+            <div class="panel-heading clearfix">
+                <strong>Agent Auto-Update</strong>
+                <span class="label {{ $policyBadgeClass }}" style="margin-left: 6px;">{{ $policyBadgeText }}</span>
+                <div class="pull-right">
+                    <form method="post" action="{{ route('librenms-proxy.settings.auto-update') }}" style="display: inline-block; margin: 0;">
+                        @csrf
+                        <input type="hidden" name="mode" value="paused">
+                        <button type="submit" class="btn btn-danger btn-xs">Pause Updates</button>
+                    </form>
+                    <button type="submit" form="form-fleet-auto-update" class="btn btn-primary btn-xs">Save</button>
+                </div>
+            </div>
+            <div class="panel-body">
+                <form id="form-fleet-auto-update" method="post" action="{{ route('librenms-proxy.settings.auto-update') }}">
+                    @csrf
+                    <div class="row">
+                        <div class="col-md-4 form-group" style="margin-bottom: 10px;">
+                            <label for="fleet-update-mode">Update Mode</label>
+                            <select id="fleet-update-mode" name="mode" class="form-control input-sm" onchange="(function(sel){var pinned=sel.value==='pinned';var pWrap=document.getElementById('fleet-pinned-wrap');var aWrap=document.getElementById('fleet-auto-wrap');if(pWrap){pWrap.style.display=pinned?'':'none';}if(aWrap){aWrap.style.display=pinned?'none':'';}})(this)">
+                                <option value="paused" @if ($policyMode === 'paused') selected @endif>Off (Manual update only)</option>
+                                <option value="canary" @if ($policyMode === 'canary') selected @endif>Test Group Only (Canary)</option>
+                                <option value="follow_plugin" @if ($policyMode === 'follow_plugin') selected @endif>Auto &mdash; Follow LibreNMS Plugin</option>
+                                <option value="pinned" @if ($policyMode === 'pinned') selected @endif>Pin Specific Version</option>
+                            </select>
+                            <p class="help-block" style="margin: 5px 0 0 0; font-size: 12px;">
+                                Controls remote updates for both Linux VM (systemd) and Docker proxies.
+                            </p>
+                        </div>
+                        <div class="col-md-4 form-group" style="margin-bottom: 10px;">
+                            <label for="fleet-pinned-version">Target Version</label>
+                            <div id="fleet-auto-wrap" style="{{ $policyMode === 'pinned' ? 'display:none;' : '' }}">
+                                <input type="text" class="form-control input-sm" readonly value="v{{ $installedPluginVersion }} (matches plugin)">
+                                <p class="help-block" style="margin: 5px 0 0 0; font-size: 12px;">
+                                    Updates automatically whenever LibreNMS updates this plugin
+                                </p>
+                            </div>
+                            <div id="fleet-pinned-wrap" style="{{ $policyMode === 'pinned' ? '' : 'display:none;' }}">
+                                <input id="fleet-pinned-version" type="text" name="pinned_version" class="form-control input-sm" value="{{ old('pinned_version', $fleetPolicy['pinned_version'] ?: $installedPluginVersion) }}" placeholder="0.9.0" style="margin-bottom: 6px;">
+                                <input type="text" name="pinned_sha256" class="form-control input-sm" value="{{ old('pinned_sha256', $fleetPolicy['pinned_sha256']) }}" placeholder="Optional SHA-256 (64 hex chars)">
+                                <p class="help-block" style="margin: 5px 0 0 0; font-size: 12px;">
+                                    Leave SHA-256 blank to verify against release SHA256SUMS automatically.
+                                </p>
+                            </div>
+                        </div>
+                        <div class="col-md-4 form-group" style="margin-bottom: 10px;">
+                            <label>Safety Checks</label>
+                            <div class="well well-sm" style="margin-bottom: 0; padding: 8px 10px; font-size: 12px;">
+                                <div>Checksum (SHA-256): <strong>Always On</strong></div>
+                                <div>Auto-Rollback: <strong>60s if offline</strong></div>
+                                <div>Update Delay: <strong>Random 0&ndash;3 min</strong></div>
+                            </div>
+                        </div>
+                    </div>
+                </form>
+            </div>
+        </div>
+
         <div class="row">
             <div class="col-md-6">
                 <div class="panel panel-default">
@@ -579,7 +678,16 @@ LIBRENMS_PROXY_TOKEN={{ $rot['bearer_token'] }}</pre>
                             <tr><td class="text-muted">RRD Directory</td><td><code>{{ $rrdDir }}</code></td></tr>
                             <tr><td class="text-muted">RRDCached</td><td><code>{{ $rrdcachedAddress }}</code></td></tr>
                             <tr><td class="text-muted">API Rate Limit</td><td><code>{{ $apiRateLimit }} req/min</code></td></tr>
-                            <tr><td class="text-muted">Recommended Agent Version</td><td><code>v{{ ltrim($recommendedAgentVersion, 'vV') }}</code> @if ($outdatedProxiesCount > 0)<span class="label label-warning">{{ $outdatedProxiesCount }} outdated</span>@endif</td></tr>
+                            <tr><td class="text-muted">Plugin Version</td><td><code>v{{ $installedPluginVersion }}</code></td></tr>
+                            <tr>
+                                <td class="text-muted">Agent Versions</td>
+                                <td>
+                                    <span class="label label-success">{{ $upToDateProxiesCount }} up to date</span>
+                                    @if ($outdatedProxiesCount > 0)
+                                        <span class="label label-warning">{{ $outdatedProxiesCount }} pending</span>
+                                    @endif
+                                </td>
+                            </tr>
                         </table>
                     </div>
                 </div>

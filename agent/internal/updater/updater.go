@@ -4,9 +4,11 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"math/rand/v2"
 	"net/http"
 	"os"
 	"os/exec"
@@ -27,6 +29,25 @@ type Config struct {
 	VerifyBinaryFn func(ctx context.Context, candidatePath string) error
 	// Optional custom download base URL (primarily for deterministic testing).
 	DownloadBaseURL string
+	// JitterMax adds a random stagger delay [0, JitterMax) before downloading/swapping
+	// so large branch fleets do not download and restart simultaneously.
+	JitterMax time.Duration
+}
+
+// PendingUpdate tracks a newly swapped binary awaiting post-restart heartbeat confirmation.
+type PendingUpdate struct {
+	FromVersion string `json:"from_version"`
+	ToVersion   string `json:"to_version"`
+	SwappedAt   int64  `json:"swapped_at"`
+	Attempts    int    `json:"attempts"`
+}
+
+// UpdateEvent reports the outcome of a self-update attempt to Central on the next heartbeat.
+type UpdateEvent struct {
+	Status      string `json:"status"`
+	FromVersion string `json:"from_version"`
+	ToVersion   string `json:"to_version"`
+	Reason      string `json:"reason,omitempty"`
 }
 
 // NeedsUpdate returns true strictly when target is a newer SemVer than current.
@@ -78,6 +99,20 @@ func ApplyUpdate(ctx context.Context, cfg Config, targetVersion, expectedSHA256 
 	}
 	if strings.TrimSpace(cfg.BinaryPath) == "" {
 		return false, errors.New("updater: BinaryPath is required")
+	}
+
+	// Stagger fleet downloads & restarts with context-cancellable random jitter
+	if cfg.JitterMax > 0 {
+		delay := time.Duration(rand.Int64N(int64(cfg.JitterMax)))
+		if delay > 0 {
+			timer := time.NewTimer(delay)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return false, ctx.Err()
+			case <-timer.C:
+			}
+		}
 	}
 
 	httpClient := buildUpdaterHTTPClient(cfg.HTTPClient)
@@ -156,7 +191,167 @@ func ApplyUpdate(ctx context.Context, cfg Config, targetVersion, expectedSHA256 
 		return false, fmt.Errorf("updater: atomic swap failed (rolled back): %w", err)
 	}
 
+	// 5. Record pending health-confirmation marker for the 60s post-restart rollback watchdog
+	_ = writeJSONAtomic(PendingPath(cfg.BinaryPath), PendingUpdate{
+		FromVersion: strings.TrimLeft(strings.TrimSpace(cfg.CurrentVersion), "vV"),
+		ToVersion:   strings.TrimLeft(strings.TrimSpace(targetVersion), "vV"),
+		SwappedAt:   time.Now().Unix(),
+		Attempts:    0,
+	})
+
 	return true, nil
+}
+
+// PendingPath returns the path to the pending update marker beside the active binary.
+func PendingPath(binaryPath string) string {
+	return binaryPath + ".pending.json"
+}
+
+// EventPath returns the path to the persisted update outcome telemetry beside the active binary.
+func EventPath(binaryPath string) string {
+	return binaryPath + ".event.json"
+}
+
+// CheckPendingOnStartup inspects whether this process started right after a self-update.
+// On the first boot (Attempts 0 -> 1), it returns the pending metadata so main() can arm
+// the 60s heartbeat watchdog. If the new binary already crashed before confirming (Attempts >= 2),
+// it immediately restores `.prev`, records a rollback event, and returns rolledBack=true.
+func CheckPendingOnStartup(binaryPath, currentVersion string) (*PendingUpdate, bool, error) {
+	if strings.TrimSpace(binaryPath) == "" {
+		return nil, false, nil
+	}
+	raw, err := os.ReadFile(PendingPath(binaryPath))
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, false, nil
+		}
+		return nil, false, err
+	}
+
+	var p PendingUpdate
+	if err := json.Unmarshal(raw, &p); err != nil {
+		_ = os.Remove(PendingPath(binaryPath))
+		return nil, false, nil
+	}
+
+	// If the currently running binary is already the old version (e.g. external restore), clear marker
+	curClean := strings.TrimLeft(strings.TrimSpace(currentVersion), "vV")
+	if p.FromVersion != "" && curClean == p.FromVersion && curClean != p.ToVersion {
+		_ = os.Remove(PendingPath(binaryPath))
+		return nil, false, nil
+	}
+
+	p.Attempts++
+	if p.Attempts >= 2 {
+		rbErr := RollbackPendingUpdate(binaryPath, "startup_crash_loop")
+		return &p, true, rbErr
+	}
+
+	if err := writeJSONAtomic(PendingPath(binaryPath), p); err != nil {
+		return &p, false, err
+	}
+	return &p, false, nil
+}
+
+// ConfirmPendingUpdate clears the pending marker after a healthy post-update heartbeat
+// and persists a `succeeded` UpdateEvent until Central acknowledges it.
+func ConfirmPendingUpdate(binaryPath string) (*UpdateEvent, error) {
+	if strings.TrimSpace(binaryPath) == "" {
+		return nil, nil
+	}
+	raw, err := os.ReadFile(PendingPath(binaryPath))
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, nil
+		}
+		return nil, err
+	}
+
+	var p PendingUpdate
+	if err := json.Unmarshal(raw, &p); err != nil {
+		_ = os.Remove(PendingPath(binaryPath))
+		return nil, nil
+	}
+
+	_ = os.Remove(PendingPath(binaryPath))
+	ev := &UpdateEvent{
+		Status:      "succeeded",
+		FromVersion: p.FromVersion,
+		ToVersion:   p.ToVersion,
+	}
+	_ = SavePendingEvent(binaryPath, ev)
+	return ev, nil
+}
+
+// RollbackPendingUpdate restores `<binaryPath>.prev`, removes the pending marker,
+// and persists a `rolled_back` UpdateEvent so the restored binary reports it on next heartbeat.
+func RollbackPendingUpdate(binaryPath, reason string) error {
+	var p PendingUpdate
+	if raw, err := os.ReadFile(PendingPath(binaryPath)); err == nil {
+		_ = json.Unmarshal(raw, &p)
+	}
+
+	rbErr := Rollback(binaryPath)
+	_ = os.Remove(PendingPath(binaryPath))
+
+	ev := &UpdateEvent{
+		Status:      "rolled_back",
+		FromVersion: p.FromVersion,
+		ToVersion:   p.ToVersion,
+		Reason:      strings.TrimSpace(reason),
+	}
+	_ = SavePendingEvent(binaryPath, ev)
+
+	return rbErr
+}
+
+// SavePendingEvent persists an UpdateEvent beside the binary so it survives process restart.
+func SavePendingEvent(binaryPath string, ev *UpdateEvent) error {
+	if strings.TrimSpace(binaryPath) == "" || ev == nil {
+		return nil
+	}
+	return writeJSONAtomic(EventPath(binaryPath), ev)
+}
+
+// LoadPendingEvent loads any unacknowledged UpdateEvent waiting to be reported to Central.
+func LoadPendingEvent(binaryPath string) *UpdateEvent {
+	if strings.TrimSpace(binaryPath) == "" {
+		return nil
+	}
+	raw, err := os.ReadFile(EventPath(binaryPath))
+	if err != nil {
+		return nil
+	}
+	var ev UpdateEvent
+	if err := json.Unmarshal(raw, &ev); err != nil || ev.Status == "" {
+		_ = os.Remove(EventPath(binaryPath))
+		return nil
+	}
+	return &ev
+}
+
+// ClearPendingEvent removes the persisted UpdateEvent once Central has acknowledged it.
+func ClearPendingEvent(binaryPath string) {
+	if strings.TrimSpace(binaryPath) == "" {
+		return
+	}
+	_ = os.Remove(EventPath(binaryPath))
+}
+
+func writeJSONAtomic(path string, v any) error {
+	data, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, data, 0o600); err != nil {
+		return err
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	return nil
 }
 
 // Rollback restores `<binaryPath>.prev` back to `<binaryPath>`.

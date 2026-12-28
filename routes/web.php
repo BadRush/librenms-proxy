@@ -18,6 +18,7 @@ Route::prefix('plugins/librenms-proxy')
         Route::get('/', [ProxyUiController::class, 'index'])->name('librenms-proxy.dashboard');
         Route::post('/nodes', [ProxyUiController::class, 'store'])->name('librenms-proxy.nodes.store');
         Route::patch('/nodes/{proxyNode}', [ProxyUiController::class, 'update'])->name('librenms-proxy.nodes.update');
+        Route::patch('/nodes/{proxyNode}/update-policy', [ProxyUiController::class, 'updateNodePolicy'])->name('librenms-proxy.nodes.update-policy');
         Route::post('/nodes/{proxyNode}/rotate-token', [ProxyUiController::class, 'rotateToken'])->name('librenms-proxy.nodes.rotate-token');
         Route::post('/nodes/{proxyNode}/reset-chain', [ProxyUiController::class, 'resetChain'])->name('librenms-proxy.nodes.reset-chain');
         Route::post('/nodes/{proxyNode}/discover', [ProxyUiController::class, 'discoverProxy'])->name('librenms-proxy.nodes.discover');
@@ -32,6 +33,7 @@ Route::prefix('plugins/librenms-proxy')
         Route::post('/scans/{subnetScan}/enroll', [ProxyUiController::class, 'enrollScanCandidates'])->name('librenms-proxy.scans.enroll');
 
         Route::post('/alert-rules/install', [ProxyUiController::class, 'installRecommendedAlertRules'])->name('librenms-proxy.alert-rules.install');
+        Route::post('/settings/auto-update', [ProxyUiController::class, 'updateFleetAutoUpdate'])->name('librenms-proxy.settings.auto-update');
     });
 
 // Read-only Cross-Plugin Ecosystem API (for weathermap-v2, librenms-grapher, & NOC TV Kiosk)

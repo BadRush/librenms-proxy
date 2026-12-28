@@ -10,6 +10,7 @@ use BadRush\Proxy\Models\ProxyNode;
 use BadRush\Proxy\Models\ProxyOfflineEvent;
 use BadRush\Proxy\Models\ProxySubnetScan;
 use BadRush\Proxy\Services\BulkDeviceOnboardingService;
+use BadRush\Proxy\Services\FleetUpdatePolicyService;
 use BadRush\Proxy\Services\NativeSnmpCredentialResolver;
 use BadRush\Proxy\Services\PollerGroupSyncService;
 use BadRush\Proxy\Services\RecommendedAlertRuleService;
@@ -31,6 +32,7 @@ final class ProxyUiController
         private readonly NativeSnmpCredentialResolver $credentialResolver,
         private readonly RecommendedAlertRuleService $alertRuleService,
         private readonly BulkDeviceOnboardingService $bulkOnboarding,
+        private readonly FleetUpdatePolicyService $fleetUpdatePolicy,
     ) {}
 
     public function index(Request $request): View
@@ -82,10 +84,21 @@ final class ProxyUiController
 
         $offlineNodes = $nodes->filter(static fn (ProxyNode $n): bool => $n->status === 'offline')->values();
         $driftThreshold = (int) config('librenms-proxy.clock_skew_warn_seconds', 5);
-        $recommendedAgentVersion = (string) config('librenms-proxy.recommended_agent_version', '0.5.0');
+        $fleetPolicy = $this->fleetUpdatePolicy->getGlobalPolicy();
+        $installedPluginVersion = $fleetPolicy['installed_version'];
+        $recommendedAgentVersion = $installedPluginVersion;
         $outdatedProxiesCount = $nodes->filter(
             static fn (ProxyNode $n): bool => $n->isAgentOutdated($recommendedAgentVersion)
         )->count();
+        $upToDateProxiesCount = $nodes->filter(
+            static fn (ProxyNode $n): bool => trim((string) ($n->agent_version ?? '')) !== ''
+                && ! $n->isAgentOutdated($recommendedAgentVersion)
+        )->count();
+
+        $nodeUpdateTargets = [];
+        foreach ($nodes as $n) {
+            $nodeUpdateTargets[$n->id] = $this->fleetUpdatePolicy->resolveTargetForNode($n);
+        }
 
         $stats = [
             'proxies_total' => $nodes->count(),
@@ -122,6 +135,10 @@ final class ProxyUiController
             'centralUrl' => rtrim($request->getSchemeAndHttpHost() ?: (string) config('app.url', 'https://librenms.example.com'), '/'),
             'agentDockerImage' => (string) config('librenms-proxy.agent_docker_image', 'ghcr.io/badrush/librenms-proxy-agent:latest'),
             'recommendedAgentVersion' => $recommendedAgentVersion,
+            'installedPluginVersion' => $installedPluginVersion,
+            'fleetPolicy' => $fleetPolicy,
+            'nodeUpdateTargets' => $nodeUpdateTargets,
+            'upToDateProxiesCount' => $upToDateProxiesCount,
             'outdatedProxiesCount' => $outdatedProxiesCount,
             'recommendedAlertRules' => $this->alertRuleService->inspectStatus(),
             'alertRulesTableAvailable' => $this->alertRuleService->isNativeAlertRulesAvailable(),
@@ -200,6 +217,54 @@ final class ProxyUiController
         return redirect()
             ->route('librenms-proxy.dashboard', ['tab' => 'proxies'])
             ->with('proxy_notice', sprintf('Updated proxy %s (%s).', $proxyNode->name, $proxyNode->site_code));
+    }
+
+    public function updateNodePolicy(Request $request, ProxyNode $proxyNode): RedirectResponse
+    {
+        $validated = $request->validate([
+            'update_policy' => ['required', 'in:auto,canary,paused'],
+        ]);
+
+        $proxyNode->forceFill([
+            'update_policy' => $validated['update_policy'],
+        ])->save();
+
+        $label = match ($validated['update_policy']) {
+            ProxyNode::UPDATE_POLICY_CANARY => 'Test First (Canary)',
+            ProxyNode::UPDATE_POLICY_PAUSED => 'Off (Manual)',
+            default => 'Auto',
+        };
+
+        return redirect()
+            ->route('librenms-proxy.dashboard', ['tab' => 'proxies'])
+            ->with('proxy_notice', sprintf('Updated auto-update policy for %s (%s) to %s.', $proxyNode->name, $proxyNode->site_code, $label));
+    }
+
+    public function updateFleetAutoUpdate(Request $request): RedirectResponse
+    {
+        $validated = $request->validate([
+            'mode' => ['required', 'in:paused,canary,follow_plugin,pinned'],
+            'pinned_version' => ['nullable', 'required_if:mode,pinned', 'string', 'max:32', 'regex:/^v?\d+\.\d+\.\d+$/'],
+            'pinned_sha256' => ['nullable', 'string', 'regex:/^[a-fA-F0-9]{64}$/'],
+        ]);
+
+        $mode = (string) $validated['mode'];
+        $pinnedVersion = is_string($validated['pinned_version'] ?? null) ? $validated['pinned_version'] : null;
+        $pinnedSha256 = is_string($validated['pinned_sha256'] ?? null) ? $validated['pinned_sha256'] : null;
+
+        $this->fleetUpdatePolicy->saveGlobalPolicy($mode, $pinnedVersion, $pinnedSha256);
+
+        $policy = $this->fleetUpdatePolicy->getGlobalPolicy();
+        $notice = match ($policy['mode']) {
+            FleetUpdatePolicyService::MODE_CANARY => sprintf('Agent auto-update set to Test Group Only (Canary) — target v%s.', $policy['effective_version']),
+            FleetUpdatePolicyService::MODE_FOLLOW_PLUGIN => sprintf('Agent auto-update set to Auto (Follow LibreNMS Plugin) — target v%s.', $policy['effective_version']),
+            FleetUpdatePolicyService::MODE_PINNED => sprintf('Agent auto-update pinned to v%s.', $policy['effective_version']),
+            default => 'Agent auto-update paused (Off / Manual only).',
+        };
+
+        return redirect()
+            ->route('librenms-proxy.dashboard', ['tab' => 'settings'])
+            ->with('proxy_notice', $notice);
     }
 
     public function rotateToken(Request $request, ProxyNode $proxyNode): RedirectResponse

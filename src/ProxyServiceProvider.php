@@ -16,6 +16,7 @@ use BadRush\Proxy\Observers\DevicePollingMethodProxyObserver;
 use BadRush\Proxy\Observers\DeviceProxySyncObserver;
 use BadRush\Proxy\Services\AlertSuppressionService;
 use BadRush\Proxy\Services\BulkDeviceOnboardingService;
+use BadRush\Proxy\Services\FleetUpdatePolicyService;
 use BadRush\Proxy\Services\HistoryPruningService;
 use BadRush\Proxy\Services\HmacChainVerifier;
 use BadRush\Proxy\Services\LibreNmsNativeSyncService;
@@ -84,6 +85,7 @@ final class ProxyServiceProvider extends ServiceProvider
         $this->app->singleton(HistoryPruningService::class);
         $this->app->singleton(RecommendedAlertRuleService::class);
         $this->app->singleton(BulkDeviceOnboardingService::class);
+        $this->app->singleton(FleetUpdatePolicyService::class);
         $this->app->singleton(ProxyEcosystemService::class);
         $this->app->alias(ProxyEcosystemService::class, 'librenms-proxy.ecosystem');
     }

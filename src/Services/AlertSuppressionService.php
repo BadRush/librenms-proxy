@@ -228,6 +228,65 @@ final class AlertSuppressionService
         return $inserted;
     }
 
+    /**
+     * Record a self-update outcome (succeeded or rolled_back) reported by a branch agent
+     * into both `proxy_offline_events` and native LibreNMS `eventlog`.
+     */
+    public function recordAgentUpdateEvent(
+        ProxyNode $node,
+        string $status,
+        string $fromVersion,
+        string $toVersion,
+        ?string $reason = null,
+        ?Carbon $now = null,
+    ): void {
+        $reference = $now ?? now();
+        $cleanFrom = ltrim(trim($fromVersion), 'vV') ?: 'unknown';
+        $cleanTo = ltrim(trim($toVersion), 'vV') ?: 'unknown';
+        $cleanReason = trim((string) ($reason ?? ''));
+
+        if ($status === 'rolled_back') {
+            $eventType = 'agent_update_rolled_back';
+            $severity = 'critical';
+            $nativeSev = 5;
+            $message = sprintf(
+                'Agent update rolled back on proxy %s (%s): v%s -> v%s failed%s.',
+                $node->name,
+                $node->site_code,
+                $cleanFrom,
+                $cleanTo,
+                $cleanReason !== '' ? ' ('.$cleanReason.')' : '',
+            );
+        } else {
+            $eventType = 'agent_update_succeeded';
+            $severity = 'info';
+            $nativeSev = 1;
+            $message = sprintf(
+                'Agent updated on proxy %s (%s): v%s -> v%s.',
+                $node->name,
+                $node->site_code,
+                $cleanFrom,
+                $cleanTo,
+            );
+        }
+
+        ProxyOfflineEvent::query()->create([
+            'proxy_node_id' => $node->id,
+            'event_type' => $eventType,
+            'severity' => $severity,
+            'occurred_at' => $reference->getTimestamp(),
+            'message' => $message,
+            'context' => array_filter([
+                'status' => $status,
+                'from_version' => $cleanFrom,
+                'to_version' => $cleanTo,
+                'reason' => $cleanReason !== '' ? $cleanReason : null,
+            ], static fn (mixed $v): bool => $v !== null),
+        ]);
+
+        $this->writeNativeEventlog(null, $message, 'proxy', $nativeSev, $reference);
+    }
+
     private function openNativeMaintenanceWindow(ProxyNode $node, CarbonInterface $reference): ?int
     {
         if (

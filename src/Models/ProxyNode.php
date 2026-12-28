@@ -34,6 +34,7 @@ use Illuminate\Support\Carbon;
  * @property int $sqlite_bytes
  * @property int $last_clock_skew_sec
  * @property string|null $agent_version
+ * @property string $update_policy
  * @property Carbon|null $last_heartbeat_at
  * @property Carbon|null $offline_since
  * @property-read Collection<int, ProxyDeviceMap> $deviceMaps
@@ -41,6 +42,21 @@ use Illuminate\Support\Carbon;
 class ProxyNode extends Model
 {
     public const GENESIS_HASH = '0000000000000000000000000000000000000000000000000000000000000000';
+
+    public const UPDATE_POLICY_AUTO = 'auto';
+
+    public const UPDATE_POLICY_CANARY = 'canary';
+
+    public const UPDATE_POLICY_PAUSED = 'paused';
+
+    /**
+     * @var list<string>
+     */
+    public const VALID_UPDATE_POLICIES = [
+        self::UPDATE_POLICY_AUTO,
+        self::UPDATE_POLICY_CANARY,
+        self::UPDATE_POLICY_PAUSED,
+    ];
 
     protected $table = 'proxy_nodes';
 
@@ -68,6 +84,7 @@ class ProxyNode extends Model
         'sqlite_bytes',
         'last_clock_skew_sec',
         'agent_version',
+        'update_policy',
         'last_heartbeat_at',
         'offline_since',
     ];

@@ -8,6 +8,7 @@ import (
 	"log"
 	"os"
 	"os/signal"
+	"strconv"
 	"sync"
 	"syscall"
 	"time"
@@ -21,7 +22,7 @@ import (
 	"github.com/BadRush/librenms-proxy/agent/internal/updater"
 )
 
-const agentVersion = "0.8.2"
+const agentVersion = "0.9.0"
 
 func main() {
 	showVersion := flag.Bool("version", false, "Print agent version and exit")
@@ -38,11 +39,26 @@ func main() {
 	clientCert := flag.String("client-cert", envOrDefault("LIBRENMS_PROXY_CLIENT_CERT", ""), "Optional path to mTLS client certificate PEM")
 	clientKey := flag.String("client-key", envOrDefault("LIBRENMS_PROXY_CLIENT_KEY", ""), "Optional path to mTLS client private key PEM")
 	autoUpdate := flag.Bool("auto-update", envOrDefault("LIBRENMS_PROXY_AUTO_UPDATE", "false") == "true", "Opt-in remote self-update when Central announces target_agent_version (verifies SHA256SUMS + atomic swap)")
+	updateJitterSec := flag.Int("update-jitter-max", envIntOrDefault("LIBRENMS_PROXY_UPDATE_JITTER_SECONDS", 180), "Maximum random stagger delay in seconds before downloading/applying an auto-update")
 	flag.Parse()
 
 	if *showVersion {
 		fmt.Printf("librenms-proxy-agent v%s\n", agentVersion)
 		return
+	}
+
+	execPath, _ := os.Executable()
+	pendingUpdate, rolledBackOnBoot, bootCheckErr := updater.CheckPendingOnStartup(execPath, agentVersion)
+	if rolledBackOnBoot {
+		if bootCheckErr != nil {
+			log.Printf("CRITICAL: startup crash-loop rollback failed: %v", bootCheckErr)
+		} else {
+			log.Printf("CRITICAL: startup crash-loop detected after update to v%s; restored previous binary and exiting for supervisor restart", agentVersion)
+		}
+		os.Exit(1)
+	}
+	if bootCheckErr != nil {
+		log.Printf("WARNING: unable to inspect pending update marker: %v", bootCheckErr)
 	}
 
 	if *proxyUUID == "" || *bearerToken == "" || *signingSecret == "" {
@@ -73,19 +89,72 @@ func main() {
 	collector := poller.NewEdgeCollectorWithWorkers(3*time.Second, *workers)
 	discoveryExec := relay.NewExecutor(8 * time.Second)
 	subnetScanner := scanner.NewScanner()
-	execPath, _ := os.Executable()
+	if persistedEv := updater.LoadPendingEvent(execPath); persistedEv != nil {
+		client.SetPendingUpdateEvent(persistedEv)
+	}
+	client.OnUpdateEventSent = func() {
+		updater.ClearPendingEvent(execPath)
+	}
+
+	jitterMax := time.Duration(0)
+	if *updateJitterSec > 0 {
+		jitterMax = time.Duration(*updateJitterSec) * time.Second
+	}
 	updateCfg := updater.Config{
 		Enabled:        *autoUpdate,
 		CentralBaseURL: *centralURL,
 		BinaryPath:     execPath,
 		CurrentVersion: agentVersion,
 		HTTPClient:     client.HTTP,
+		JitterMax:      jitterMax,
 	}
 
 	sigCtx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 	ctx, cancel := context.WithCancel(sigCtx)
 	defer cancel()
+
+	// 60-second post-update rollback watchdog: if newly updated binary cannot complete
+	// a healthy heartbeat to Central within 60s, automatically restore `.prev` and exit.
+	var (
+		confirmUpdateOnce sync.Once
+		confirmUpdateCh   = make(chan struct{})
+	)
+	confirmUpdateIfPending := func() {
+		if pendingUpdate == nil {
+			return
+		}
+		confirmUpdateOnce.Do(func() {
+			close(confirmUpdateCh)
+			if ev, cErr := updater.ConfirmPendingUpdate(execPath); cErr == nil && ev != nil {
+				log.Printf("auto-update confirmed healthy: v%s -> v%s", ev.FromVersion, ev.ToVersion)
+				client.SetPendingUpdateEvent(ev)
+				// Immediately deliver confirmation telemetry to Central (best-effort)
+				if _, hbErr := client.Heartbeat(ctx); hbErr != nil {
+					log.Printf("deferred update confirmation telemetry until next heartbeat: %v", hbErr)
+				}
+			}
+		})
+	}
+	if pendingUpdate != nil {
+		log.Printf("post-update watchdog armed (60s): awaiting healthy heartbeat for v%s -> v%s", pendingUpdate.FromVersion, pendingUpdate.ToVersion)
+		go func() {
+			timer := time.NewTimer(60 * time.Second)
+			defer timer.Stop()
+			select {
+			case <-confirmUpdateCh:
+				return
+			case <-ctx.Done():
+				return
+			case <-timer.C:
+				log.Printf("CRITICAL: post-update heartbeat watchdog timed out after 60s; rolling back v%s -> v%s", pendingUpdate.ToVersion, pendingUpdate.FromVersion)
+				if rbErr := updater.RollbackPendingUpdate(execPath, "heartbeat_timeout_60s"); rbErr != nil {
+					log.Printf("ERROR: automatic rollback failed: %v", rbErr)
+				}
+				cancel()
+			}
+		}()
+	}
 
 	if *metricsAddr != "" {
 		go func() {
@@ -104,8 +173,11 @@ func main() {
 	// Immediate initial check-in (non-fatal if starting offline)
 	if hb, err := client.Heartbeat(ctx); err != nil {
 		log.Printf("initial check-in deferred (offline mode): %v", err)
-	} else if hb.ClockStatus != "ok" {
-		log.Printf("WARNING: time drift=%ds (%s) — check NTP/chronyd", hb.ClockSkewSec, hb.ClockStatus)
+	} else {
+		confirmUpdateIfPending()
+		if hb.ClockStatus != "ok" {
+			log.Printf("WARNING: time drift=%ds (%s) — check NTP/chronyd", hb.ClockSkewSec, hb.ClockStatus)
+		}
 	}
 
 	var (
@@ -245,15 +317,16 @@ func main() {
 					log.Printf("check-in failed (WAN offline?): %v", err)
 					continue
 				}
+				confirmUpdateIfPending()
 				if hb.ClockStatus != "ok" {
 					log.Printf("WARNING: time drift=%ds (%s) — check NTP/chronyd", hb.ClockSkewSec, hb.ClockStatus)
 				}
 				if *autoUpdate && hb.TargetAgentVersion != "" && updater.NeedsUpdate(agentVersion, hb.TargetAgentVersion) {
-					log.Printf("opt-in auto-update triggered: v%s -> %s", agentVersion, hb.TargetAgentVersion)
+					log.Printf("auto-update triggered: v%s -> v%s", agentVersion, hb.TargetAgentVersion)
 					if swapped, uErr := updater.ApplyUpdate(ctx, updateCfg, hb.TargetAgentVersion, hb.TargetAgentSHA256); uErr != nil {
 						log.Printf("auto-update aborted (active binary preserved): %v", uErr)
 					} else if swapped {
-						log.Printf("auto-update staged & swapped cleanly; exiting so systemd restarts into %s", hb.TargetAgentVersion)
+						log.Printf("auto-update staged & swapped cleanly; exiting so supervisor restarts into v%s", hb.TargetAgentVersion)
 						cancel()
 						return
 					}
@@ -351,6 +424,15 @@ func main() {
 func envOrDefault(key, fallback string) string {
 	if val := os.Getenv(key); val != "" {
 		return val
+	}
+	return fallback
+}
+
+func envIntOrDefault(key string, fallback int) int {
+	if val := os.Getenv(key); val != "" {
+		if parsed, err := strconv.Atoi(val); err == nil {
+			return parsed
+		}
 	}
 	return fallback
 }
