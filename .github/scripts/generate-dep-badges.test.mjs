@@ -65,7 +65,7 @@ test('flags outdated direct Go modules and ignores indirect modules', () => {
     assert.equal(res.badges['go-deps.json'].color, 'orange');
 });
 
-test('aggregates Composer and govulncheck advisories into security badge', () => {
+test('aggregates Composer and called govulncheck advisories into security badge while ignoring uncalled findings', () => {
     const goAudit = [
         JSON.stringify({
             osv: {
@@ -74,9 +74,21 @@ test('aggregates Composer and govulncheck advisories into security badge', () =>
             },
         }),
         JSON.stringify({
+            osv: {
+                id: 'GO-2026-0002',
+                summary: 'Uncalled stdlib module finding',
+            },
+        }),
+        JSON.stringify({
             finding: {
                 osv: 'GO-2026-0001',
-                trace: [{ module: 'github.com/gosnmp/gosnmp', version: 'v1.42.1' }],
+                trace: [{ module: 'github.com/gosnmp/gosnmp', version: 'v1.47.0', function: 'Connect' }],
+            },
+        }),
+        JSON.stringify({
+            finding: {
+                osv: 'GO-2026-0002',
+                trace: [{ module: 'stdlib', version: 'v1.27.5' }],
             },
         }),
     ].join('\n');

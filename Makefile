@@ -3,7 +3,7 @@
         dev-up dev-down dev-logs e2e-up e2e-down e2e-wan-cut e2e-wan-restore
 
 PHP_IMAGE      ?= librenms-proxy-php:8.4
-GO_IMAGE       ?= golang:1.24-alpine
+GO_IMAGE       ?= golang:1.27-alpine
 UID_GID        ?= $(shell id -u):$(shell id -g)
 DOCKER_SEC_OPT ?= --security-opt label=disable
 COMPOSER_VOL   ?= librenms_proxy_composer_cache

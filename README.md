@@ -71,7 +71,7 @@ Native LibreNMS Distributed Pollers require persistent real-time TCP connections
 - **Theme-Harmonized UI & Low-Noise Storage (`v0.9.1`):**
   - Harmonized for both **LibreNMS Dark & Light themes** with clean topbar navigation, compact per-branch **Sync Status** (24h cycle summary instead of noisy per-batch tables), conditional failure table, and configurable chunked DB pruning (default 7-day batch retention via `librenms-proxy:prune-history`).
 
-### Edge Proxy Agent (`librenms-proxy-agent` — Go 1.24 Static Binary)
+### Edge Proxy Agent (`librenms-proxy-agent` — Go 1.27 Static Binary)
 - **Single Static Binary (`CGO_ENABLED=0`):**
   - Native builds for `linux/amd64` and `linux/arm64` (`< 25 MB` binary, `~25–50 MB RAM`, multi-arch Docker image on GHCR `ghcr.io/badrush/librenms-proxy-agent`).
   - LXC/container-safe unprivileged ICMP via `net.ipv4.ping_group_range` and fast initial startup poll.

@@ -217,7 +217,7 @@ export function parseGoOutdated(raw) {
 }
 
 /**
- * Parse `govulncheck -json ./...` output (only findings with actual vulnerable trace/finding).
+ * Parse `govulncheck -json ./...` output (only symbol-level findings actually called by the code).
  */
 export function parseGoVulncheck(raw) {
     const events = typeof raw === 'string' ? parseJsonStream(raw) : (Array.isArray(raw) ? raw : []);
@@ -234,6 +234,10 @@ export function parseGoVulncheck(raw) {
         if (evt.finding && typeof evt.finding === 'object' && typeof evt.finding.osv === 'string') {
             const id = evt.finding.osv;
             const trace = Array.isArray(evt.finding.trace) ? evt.finding.trace : [];
+            const isCalledSymbol = trace.some((t) => t && typeof t.function === 'string' && t.function !== '');
+            if (!isCalledSymbol) {
+                continue;
+            }
             const mod = trace.find((t) => t && typeof t.module === 'string' && t.module !== '')?.module || 'go';
             if (!findingIds.has(id)) {
                 findingIds.set(id, mod);

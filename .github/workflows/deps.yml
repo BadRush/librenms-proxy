@@ -37,10 +37,10 @@ jobs:
           tools: composer:v2
           coverage: none
 
-      - name: Setup Go 1.24
+      - name: Setup Go 1.27
         uses: actions/setup-go@v5
         with:
-          go-version: '1.24'
+          go-version: '1.27'
           cache-dependency-path: agent/go.sum
 
       - name: Setup Node 22
@@ -59,7 +59,7 @@ jobs:
       - name: Collect Composer & Go outdated/audit JSON
         run: |
           mkdir -p /tmp/dep-audit
-          composer outdated --direct --format=json > /tmp/dep-audit/composer-outdated.json || true
+          composer outdated --direct --no-dev --format=json > /tmp/dep-audit/composer-outdated.json || true
           composer audit --format=json --abandoned=report > /tmp/dep-audit/composer-audit.json || true
           (cd agent && go list -m -u -json all) > /tmp/dep-audit/go-outdated.json || true
           (cd agent && govulncheck -json ./...) > /tmp/dep-audit/go-audit.json || true
