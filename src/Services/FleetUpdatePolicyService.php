@@ -64,9 +64,9 @@ final class FleetUpdatePolicyService
             }
         }
 
-        $fallback = $this->normalizeSemver((string) config('librenms-proxy.recommended_agent_version', '0.9.1'));
+        $fallback = $this->normalizeSemver((string) config('librenms-proxy.recommended_agent_version', '0.9.2'));
 
-        return $fallback !== '' ? $fallback : '0.9.1';
+        return $fallback !== '' ? $fallback : '0.9.2';
     }
 
     /**
