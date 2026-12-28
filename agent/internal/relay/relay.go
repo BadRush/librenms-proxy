@@ -494,18 +494,18 @@ func discoverMempools(client *gosnmp.GoSNMP) []DiscoveredMempool {
 func discoverSensors(client *gosnmp.GoSNMP) []DiscoveredSensor {
 	out := make([]DiscoveredSensor, 0)
 
-	// 1. MikroTik health scalars
+	// 1. MikroTik health scalars (signed Int64 so negative outdoor temperatures are preserved)
 	if pkt, err := client.Get([]string{oidMikrotikTemp, oidMikrotikVoltage}); err == nil && pkt != nil {
 		for _, v := range pkt.Variables {
-			if v.Type == gosnmp.NoSuchObject || v.Type == gosnmp.NoSuchInstance || v.Type == gosnmp.Null {
+			if v.Type == gosnmp.NoSuchObject || v.Type == gosnmp.NoSuchInstance || v.Type == gosnmp.Null || v.Type == gosnmp.EndOfMibView {
 				continue
 			}
-			val := float64(pduUint64(v))
-			if val <= 0 {
-				continue
-			}
+			val := float64(pduInt64(v))
 			switch normalizeOID(v.Name) {
 			case oidMikrotikTemp:
+				if val == 0 || val < -1000 {
+					continue
+				}
 				out = append(out, DiscoveredSensor{
 					Class:      "temperature",
 					Type:       "routeros",
@@ -517,6 +517,9 @@ func discoverSensors(client *gosnmp.GoSNMP) []DiscoveredSensor {
 					Multiplier: 1,
 				})
 			case oidMikrotikVoltage:
+				if val <= 0 {
+					continue
+				}
 				out = append(out, DiscoveredSensor{
 					Class:      "voltage",
 					Type:       "routeros",
@@ -544,8 +547,8 @@ func discoverSensors(client *gosnmp.GoSNMP) []DiscoveredSensor {
 		if !ok {
 			return nil
 		}
-		rawVal := float64(pduUint64(pdu))
-		if rawVal <= 0 {
+		rawVal := float64(pduInt64(pdu))
+		if rawVal == 0 || rawVal < -100000 {
 			return nil
 		}
 		descr := lmNames[idx]
@@ -620,6 +623,13 @@ func pduUint64(pdu gosnmp.SnmpPDU) uint64 {
 		return 0
 	}
 	return gosnmp.ToBigInt(pdu.Value).Uint64()
+}
+
+func pduInt64(pdu gosnmp.SnmpPDU) int64 {
+	if pdu.Value == nil {
+		return 0
+	}
+	return gosnmp.ToBigInt(pdu.Value).Int64()
 }
 
 func formatMAC(pdu gosnmp.SnmpPDU) string {
@@ -697,6 +707,32 @@ func executeGenericWalkPlan(client *gosnmp.GoSNMP, plan []WalkPlanItem) map[stri
 			count++
 			return nil
 		})
+
+		// Fallback to direct SNMP GET when BulkWalk returns empty (captures scalar `.0` OIDs from YAML)
+		if len(entries) == 0 {
+			getOIDs := []string{base}
+			if !strings.HasSuffix(base, ".0") {
+				getOIDs = append(getOIDs, base+".0")
+			}
+			if pkt, gErr := client.Get(getOIDs); gErr == nil && pkt != nil {
+				for _, pdu := range pkt.Variables {
+					if pdu.Value == nil || pdu.Type == gosnmp.NoSuchObject || pdu.Type == gosnmp.NoSuchInstance || pdu.Type == gosnmp.Null || pdu.Type == gosnmp.EndOfMibView {
+						continue
+					}
+					full := normalizeOID(pdu.Name)
+					idx := "0"
+					if strings.HasPrefix(full, prefix) {
+						idx = strings.TrimPrefix(full, prefix)
+					}
+					entries = append(entries, WalkEntry{
+						OID:   full,
+						Index: idx,
+						Value: pduWalkValue(pdu),
+					})
+					break
+				}
+			}
+		}
 
 		if len(entries) > 0 {
 			results[base] = entries

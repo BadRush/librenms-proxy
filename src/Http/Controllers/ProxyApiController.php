@@ -290,6 +290,14 @@ final class ProxyApiController
                 );
             }
 
+            if (
+                $lockedNode->status === 'offline'
+                || $lockedNode->alerts_suppressed
+                || $lockedNode->active_alert_schedule_id !== null
+            ) {
+                $this->alertSuppression->markRecoveredIfOffline($lockedNode);
+            }
+
             $lockedNode->forceFill([
                 'last_acked_seq' => $seq,
                 'last_chain_hash' => $verification['computed_chain_hash'],

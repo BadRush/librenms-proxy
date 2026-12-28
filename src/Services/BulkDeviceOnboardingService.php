@@ -102,9 +102,6 @@ final class BulkDeviceOnboardingService
             ->all();
         $existingIpSet = array_fill_keys($existingBranchIps, true);
 
-        $pollerGroupId = ! $dryRun
-            ? ($this->pollerGroupSync->ensurePollerGroupForProxy($node) ?? (int) config('librenms-proxy.poller_group_id', 99))
-            : null;
         $createdMaps = [];
 
         foreach ($lines as $idx => $line) {
@@ -176,19 +173,7 @@ final class BulkDeviceOnboardingService
             ];
 
             if (! $dryRun) {
-                $nativeDeviceId = null;
-                if (Schema::hasTable('devices')) {
-                    $existingId = DB::table('devices')->where('hostname', $host)->value('device_id');
-                    if ($existingId !== null) {
-                        $nativeDeviceId = (int) $existingId;
-                        DB::table('devices')
-                            ->where('device_id', $nativeDeviceId)
-                            ->update([
-                                'overwrite_ip' => $ip,
-                                'poller_group' => $pollerGroupId,
-                            ]);
-                    }
-                }
+                $nativeDeviceId = $this->pollerGroupSync->ensureNativeDeviceForProxy($node, $host, $ip);
 
                 $createdMaps[] = ProxyDeviceMap::query()->create([
                     'proxy_node_id' => $node->id,
@@ -395,9 +380,12 @@ final class BulkDeviceOnboardingService
 
             $sysName = is_string($cand['sys_name'] ?? null) ? trim($cand['sys_name']) : '';
             $logicalHost = $this->buildUniqueLogicalHostname($node->site_code, $sysName, $ip);
+            $detectedOs = is_string($cand['os'] ?? null) && $cand['os'] !== '' ? $cand['os'] : null;
+            $nativeDeviceId = $this->pollerGroupSync->ensureNativeDeviceForProxy($node, $logicalHost, $ip, $detectedOs);
 
             $createdMaps[] = ProxyDeviceMap::query()->create([
                 'proxy_node_id' => $node->id,
+                'device_id' => $nativeDeviceId,
                 'logical_hostname' => $logicalHost,
                 'target_ip' => $ip,
                 'snmp_port' => $scan->snmp_port,
@@ -406,7 +394,7 @@ final class BulkDeviceOnboardingService
                     'credentials' => $credentials,
                     'credential_source' => $credentials !== [] ? 'custom' : 'native',
                 ],
-                'detected_os' => is_string($cand['os'] ?? null) && $cand['os'] !== '' ? $cand['os'] : null,
+                'detected_os' => $detectedOs,
                 'icmp_enabled' => true,
                 'os_sn_probe_enabled' => true,
                 'enabled' => true,

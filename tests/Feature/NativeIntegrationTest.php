@@ -4,16 +4,21 @@ declare(strict_types=1);
 
 namespace BadRush\Proxy\Tests\Feature;
 
+use BadRush\Proxy\Events\ProxyRecovered;
 use BadRush\Proxy\Models\ProxyDeviceMap;
 use BadRush\Proxy\Models\ProxyNode;
 use BadRush\Proxy\Models\ProxyOfflineEvent;
+use BadRush\Proxy\Services\AlertSuppressionService;
+use BadRush\Proxy\Services\BulkDeviceOnboardingService;
 use BadRush\Proxy\Services\HmacChainVerifier;
 use BadRush\Proxy\Services\LibreNmsNativeSyncService;
 use BadRush\Proxy\Services\ManifestCompiler;
 use BadRush\Proxy\Services\PollerGroupSyncService;
 use BadRush\Proxy\Tests\TestCase;
 use Illuminate\Database\Schema\Blueprint;
+use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Event;
 use Illuminate\Support\Facades\Schema;
 use Illuminate\Support\Str;
 
@@ -62,7 +67,13 @@ final class NativeIntegrationTest extends TestCase
             $table->unsignedBigInteger('ifOutOctets_delta')->default(0);
             $table->unsignedBigInteger('ifOutOctets_rate')->default(0);
             $table->unsignedBigInteger('ifInErrors')->default(0);
+            $table->unsignedBigInteger('ifInErrors_prev')->default(0);
+            $table->unsignedBigInteger('ifInErrors_delta')->default(0);
+            $table->unsignedBigInteger('ifInErrors_rate')->default(0);
             $table->unsignedBigInteger('ifOutErrors')->default(0);
+            $table->unsignedBigInteger('ifOutErrors_prev')->default(0);
+            $table->unsignedBigInteger('ifOutErrors_delta')->default(0);
+            $table->unsignedBigInteger('ifOutErrors_rate')->default(0);
             $table->unsignedBigInteger('poll_time')->nullable();
             $table->unsignedBigInteger('poll_prev')->nullable();
             $table->unsignedBigInteger('poll_period')->nullable();
@@ -587,5 +598,160 @@ final class NativeIntegrationTest extends TestCase
         $reconciled = $pgSync->reconcileNativePollerGroups($node);
         self::assertSame(1, $reconciled['detached']);
         self::assertSame(0, ProxyDeviceMap::query()->where('device_id', $deviceId)->count());
+    }
+
+    public function test_core_production_audit_fixes_utc_alert_schedule_auto_native_devices_error_rates_snmp_down_and_ingest_recovery(): void
+    {
+        $this->createSimulatedLibreNmsTables();
+        config()->set('app.timezone', 'Asia/Jakarta');
+
+        $token = 'lnp_audit_tok';
+        $secret = 'audit_secret';
+        $node = ProxyNode::query()->create([
+            'proxy_uuid' => (string) Str::uuid(),
+            'name' => 'Makassar Branch',
+            'site_code' => 'br-mks',
+            'tier' => 'full',
+            'token_hash' => hash('sha256', $token),
+            'signing_secret' => $secret,
+            'chain_generation' => 1,
+            'last_chain_hash' => ProxyNode::GENESIS_HASH,
+            'status' => 'online',
+            'last_heartbeat_at' => Carbon::parse('2026-12-28 14:50:00', 'Asia/Jakarta'),
+        ]);
+
+        /** @var BulkDeviceOnboardingService $onboarding */
+        $onboarding = $this->app->make(BulkDeviceOnboardingService::class);
+
+        // #3 Auto-create native LibreNMS `devices` rows for CSV import & Subnet Scan enrollment
+        $csvRes = $onboarding->importCsv($node, "logical_hostname,target_ip,snmp_version,snmp_port,community\nmks-core01,10.40.0.1,v2c,161,public\n");
+        self::assertSame(1, $csvRes['created']);
+        $csvMap = ProxyDeviceMap::query()->where('logical_hostname', 'mks-core01')->firstOrFail();
+        self::assertNotNull($csvMap->device_id);
+        self::assertDatabaseHas('devices', [
+            'device_id' => $csvMap->device_id,
+            'hostname' => 'mks-core01',
+            'overwrite_ip' => '10.40.0.1',
+            'status_reason' => '',
+        ]);
+
+        $scan = $onboarding->queueSubnetScan($node, '10.40.0.0/24', 'v2c', 161, ['community' => 'public']);
+        $onboarding->applyScanResult($node, $scan, [
+            'status' => 'ok',
+            'candidates' => [[
+                'ip' => '10.40.0.2',
+                'sys_name' => 'sw01',
+                'sys_descr' => 'RouterOS CRS326',
+                'os' => 'routeros',
+            ]],
+        ]);
+        $enrollRes = $onboarding->enrollCandidates($node, $scan->fresh(), ['10.40.0.2']);
+        self::assertSame(1, $enrollRes['created']);
+        $scanMap = ProxyDeviceMap::query()->where('target_ip', '10.40.0.2')->firstOrFail();
+        self::assertNotNull($scanMap->device_id);
+        self::assertDatabaseHas('devices', [
+            'device_id' => $scanMap->device_id,
+            'overwrite_ip' => '10.40.0.2',
+            'os' => 'routeros',
+        ]);
+
+        // #4 Port error rates & deltas + #5 SNMP-only DOWN detection (`status=0, status_reason='snmp'`)
+        $t1 = time() - 300;
+        $t2 = time();
+        $portId = DB::table('ports')->insertGetId([
+            'device_id' => $csvMap->device_id,
+            'ifIndex' => 1,
+            'ifInOctets' => 1000,
+            'ifOutOctets' => 2000,
+            'ifInErrors' => 10,
+            'ifOutErrors' => 20,
+            'poll_time' => $t1,
+        ]);
+
+        /** @var LibreNmsNativeSyncService $sync */
+        $sync = $this->app->make(LibreNmsNativeSyncService::class);
+        $sync->applyBatch($node, [
+            [
+                'logical_hostname' => 'mks-core01',
+                'ts' => $t2,
+                'ports' => [[
+                    'port_id' => $portId,
+                    'in_octets' => 1000 + (300 * 100),
+                    'out_octets' => 2000 + (300 * 200),
+                    'in_errors' => 10 + 600,  // 2 err/sec
+                    'out_errors' => 20 + 900, // 3 err/sec
+                ]],
+            ],
+            [
+                'logical_hostname' => $scanMap->logical_hostname,
+                'ts' => $t2,
+                'snmp_reachable' => false,
+            ],
+        ]);
+
+        $portRow = DB::table('ports')->where('port_id', $portId)->first();
+        self::assertNotNull($portRow);
+        self::assertSame(10, (int) $portRow->ifInErrors_prev);
+        self::assertSame(600, (int) $portRow->ifInErrors_delta);
+        self::assertSame(2, (int) $portRow->ifInErrors_rate);
+        self::assertSame(20, (int) $portRow->ifOutErrors_prev);
+        self::assertSame(900, (int) $portRow->ifOutErrors_delta);
+        self::assertSame(3, (int) $portRow->ifOutErrors_rate);
+
+        $downDev = DB::table('devices')->where('device_id', $scanMap->device_id)->first();
+        self::assertNotNull($downDev);
+        self::assertSame(0, (int) $downDev->status);
+        self::assertSame('snmp', (string) $downDev->status_reason);
+
+        // #1 alert_schedule start/end written in strict UTC (matching LibreNMS 26.11 AlertSchedule::scopeIsActive)
+        /** @var AlertSuppressionService $suppression */
+        $suppression = $this->app->make(AlertSuppressionService::class);
+        $wibNow = Carbon::parse('2026-12-28 15:00:00', 'Asia/Jakarta'); // 08:00:00 UTC
+        $marked = $suppression->sweepStaleProxies(180, $wibNow);
+        self::assertCount(1, $marked);
+
+        $node->refresh();
+        self::assertSame('offline', $node->status);
+        self::assertTrue($node->alerts_suppressed);
+        self::assertNotNull($node->active_alert_schedule_id);
+        $sched = DB::table('alert_schedule')->where('schedule_id', $node->active_alert_schedule_id)->first();
+        self::assertNotNull($sched);
+        self::assertSame('2026-12-28 08:00:00', (string) $sched->start);
+
+        // #9 POST /api/proxy/v1/ingest on an offline proxy immediately lifts suppression & dispatches ProxyRecovered
+        Event::fake([ProxyRecovered::class]);
+        $verifier = new HmacChainVerifier;
+        $rawPayload = json_encode([
+            'samples' => [[
+                'logical_hostname' => 'mks-core01',
+                'ts' => $t2,
+                'icmp' => ['status' => 1, 'rtt_avg_ms' => 2.5],
+            ]],
+        ], JSON_THROW_ON_ERROR);
+        $pHash = $verifier->computePayloadHash($rawPayload);
+        $cHash = $verifier->computeChainHash($node->proxy_uuid, 1, $t2, ProxyNode::GENESIS_HASH, $pHash);
+        $sig = 'sha256='.$verifier->signChainHash($secret, $cHash);
+
+        $this->postJson('/api/proxy/v1/ingest', [
+            'seq' => 1,
+            'chain_generation' => 1,
+            'collected_at' => $t2,
+            'prev_hash' => ProxyNode::GENESIS_HASH,
+            'chain_hash' => $cHash,
+            'payload_raw' => $rawPayload,
+        ], [
+            'Authorization' => 'Bearer '.$token,
+            'X-Proxy-Id' => $node->proxy_uuid,
+            'X-Proxy-Timestamp' => (string) time(),
+            'X-Proxy-Seq' => '1',
+            'X-Proxy-Chain-Gen' => '1',
+            'X-Proxy-Signature' => $sig,
+        ])->assertOk();
+
+        $node->refresh();
+        self::assertSame('online', $node->status);
+        self::assertFalse($node->alerts_suppressed);
+        self::assertNull($node->active_alert_schedule_id);
+        Event::assertDispatched(ProxyRecovered::class);
     }
 }

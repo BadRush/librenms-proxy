@@ -8,6 +8,7 @@ import (
 	"log"
 	"os"
 	"os/signal"
+	"sync"
 	"syscall"
 	"time"
 
@@ -20,7 +21,7 @@ import (
 	"github.com/BadRush/librenms-proxy/agent/internal/updater"
 )
 
-const agentVersion = "0.8.1"
+const agentVersion = "0.8.2"
 
 func main() {
 	showVersion := flag.Bool("version", false, "Print agent version and exit")
@@ -81,8 +82,10 @@ func main() {
 		HTTPClient:     client.HTTP,
 	}
 
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	sigCtx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
+	ctx, cancel := context.WithCancel(sigCtx)
+	defer cancel()
 
 	if *metricsAddr != "" {
 		go func() {
@@ -105,23 +108,49 @@ func main() {
 		log.Printf("WARNING: time drift=%ds (%s) — check NTP/chronyd", hb.ClockSkewSec, hb.ClockStatus)
 	}
 
-	pollInterval := 300 * time.Second
-	manifest, updated, err := client.RefreshManifest(ctx)
-	if err != nil {
-		log.Printf("initial manifest fetch deferred (offline mode): %v", err)
-	} else if manifest != nil {
-		if manifest.PollIntervalSec >= 60 {
-			pollInterval = time.Duration(manifest.PollIntervalSec) * time.Second
+	var (
+		manifestMu sync.RWMutex
+		manifest   *poller.Manifest
+		drainMu    sync.Mutex
+	)
+
+	getManifest := func() *poller.Manifest {
+		manifestMu.RLock()
+		defer manifestMu.RUnlock()
+		return manifest
+	}
+	setManifest := func(m *poller.Manifest) {
+		manifestMu.Lock()
+		manifest = m
+		manifestMu.Unlock()
+	}
+
+	drainSerialized := func(maxPerPass int) (int, error) {
+		if !drainMu.TryLock() {
+			return 0, nil
 		}
-		log.Printf("loaded manifest v%d (%d devices, updated=%v)", manifest.ManifestVersion, len(manifest.Devices), updated)
+		defer drainMu.Unlock()
+		return client.DrainFIFO(ctx, maxPerPass)
+	}
+
+	pollInterval := 300 * time.Second
+	if initialManifest, updated, err := client.RefreshManifest(ctx); err != nil {
+		log.Printf("initial manifest fetch deferred (offline mode): %v", err)
+	} else if initialManifest != nil {
+		setManifest(initialManifest)
+		if initialManifest.PollIntervalSec >= 60 {
+			pollInterval = time.Duration(initialManifest.PollIntervalSec) * time.Second
+		}
+		log.Printf("loaded manifest v%d (%d devices, updated=%v)", initialManifest.ManifestVersion, len(initialManifest.Devices), updated)
 	}
 
 	pollTicker := time.NewTicker(pollInterval)
-	heartbeatTicker := time.NewTicker(30 * time.Second)
 	discoveryTicker := time.NewTicker(15 * time.Second)
 	defer pollTicker.Stop()
-	defer heartbeatTicker.Stop()
 	defer discoveryTicker.Stop()
+
+	triggerPollCh := make(chan struct{}, 1)
+	intervalCh := make(chan time.Duration, 1)
 
 	runDiscoveryPass := func() {
 		pending, cErr := q.Count(ctx)
@@ -144,7 +173,7 @@ func main() {
 				job.JobID, res.Status, len(res.Ports), len(res.Processors), len(res.Mempools), len(res.Sensors), newVer)
 			stats.DiscoveryJobs.Add(1)
 			if m, _, mErr := client.RefreshManifest(ctx); mErr == nil && m != nil {
-				manifest = m
+				setManifest(m)
 			}
 		}
 
@@ -161,11 +190,12 @@ func main() {
 	}
 
 	runPollCycle := func() {
-		if manifest == nil || len(manifest.Devices) == 0 {
+		m := getManifest()
+		if m == nil || len(m.Devices) == 0 {
 			return
 		}
 		now := time.Now().Unix()
-		batchPayload, err := collector.PollAll(ctx, *manifest, now)
+		batchPayload, err := collector.PollAll(ctx, *m, now)
 		if err != nil {
 			log.Printf("local poll error: %v", err)
 			return
@@ -183,7 +213,10 @@ func main() {
 		stats.PollCycles.Add(1)
 		log.Printf("buffered local poll seq=%d (%d devices)", queued.Seq, len(batchPayload.Samples))
 
-		if replayed, dErr := client.DrainFIFO(ctx, 50); dErr != nil {
+		drainMu.Lock()
+		replayed, dErr := client.DrainFIFO(ctx, 50)
+		drainMu.Unlock()
+		if dErr != nil {
 			stats.WANErrors.Add(1)
 			log.Printf("central unreachable; cycle seq=%d safely stored locally (%v)", queued.Seq, dErr)
 		} else if replayed > 0 {
@@ -193,11 +226,90 @@ func main() {
 		}
 	}
 
+	// Dedicated non-blocking Heartbeat goroutine decoupled from slow SNMP polls and /24 subnet scans
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		hbTicker := time.NewTicker(30 * time.Second)
+		defer hbTicker.Stop()
+
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-hbTicker.C:
+				hb, err := client.Heartbeat(ctx)
+				if err != nil {
+					stats.WANErrors.Add(1)
+					log.Printf("check-in failed (WAN offline?): %v", err)
+					continue
+				}
+				if hb.ClockStatus != "ok" {
+					log.Printf("WARNING: time drift=%ds (%s) — check NTP/chronyd", hb.ClockSkewSec, hb.ClockStatus)
+				}
+				if *autoUpdate && hb.TargetAgentVersion != "" && updater.NeedsUpdate(agentVersion, hb.TargetAgentVersion) {
+					log.Printf("opt-in auto-update triggered: v%s -> %s", agentVersion, hb.TargetAgentVersion)
+					if swapped, uErr := updater.ApplyUpdate(ctx, updateCfg, hb.TargetAgentVersion, hb.TargetAgentSHA256); uErr != nil {
+						log.Printf("auto-update aborted (active binary preserved): %v", uErr)
+					} else if swapped {
+						log.Printf("auto-update staged & swapped cleanly; exiting so systemd restarts into %s", hb.TargetAgentVersion)
+						cancel()
+						return
+					}
+				}
+
+				current := getManifest()
+				if current == nil || hb.ManifestVersion > current.ManifestVersion {
+					prevDevices := make(map[string]struct{})
+					if current != nil {
+						for _, d := range current.Devices {
+							prevDevices[d.LogicalHostname] = struct{}{}
+						}
+					}
+					if m, _, mErr := client.RefreshManifest(ctx); mErr == nil && m != nil {
+						hasNewDevice := false
+						for _, d := range m.Devices {
+							if _, existed := prevDevices[d.LogicalHostname]; !existed {
+								hasNewDevice = true
+								break
+							}
+						}
+						setManifest(m)
+						if m.PollIntervalSec >= 60 {
+							select {
+							case intervalCh <- time.Duration(m.PollIntervalSec) * time.Second:
+							default:
+							}
+						}
+						log.Printf("refreshed manifest v%d (%d devices)", m.ManifestVersion, len(m.Devices))
+						if hasNewDevice {
+							log.Printf("newly assigned device(s) detected in manifest v%d; triggering immediate poll cycle", m.ManifestVersion)
+							select {
+							case triggerPollCh <- struct{}{}:
+							default:
+							}
+						}
+					}
+				}
+
+				if replayed, dErr := drainSerialized(50); dErr != nil {
+					stats.WANErrors.Add(1)
+					log.Printf("sync paused after %d cycles: %v", replayed, dErr)
+				} else if replayed > 0 {
+					stats.SyncedCycles.Add(uint64(replayed))
+					stats.LastSyncEpoch.Store(time.Now().Unix())
+					log.Printf("synced %d buffered cycles to Central", replayed)
+				}
+			}
+		}
+	}()
+
 	// Run one discovery check on startup if online & queue empty
 	runDiscoveryPass()
 
 	// Fast initial poll on startup (guarded by 60s SQLite cooldown to avoid rapid restart-loop spam)
-	if manifest != nil && len(manifest.Devices) > 0 {
+	if m := getManifest(); m != nil && len(m.Devices) > 0 {
 		const startupPollCooldownSec = 60
 		lastPoll, lpErr := q.LastPollEpoch(ctx)
 		elapsed := time.Now().Unix() - lastPoll
@@ -213,70 +325,22 @@ func main() {
 		select {
 		case <-ctx.Done():
 			log.Println("shutting down librenms-proxy-agent cleanly")
+			wg.Wait()
 			return
+
+		case newInterval := <-intervalCh:
+			if newInterval >= 60*time.Second && newInterval != pollInterval {
+				pollInterval = newInterval
+				pollTicker.Reset(pollInterval)
+				log.Printf("updated poll interval to %s", pollInterval)
+			}
+
+		case <-triggerPollCh:
+			runPollCycle()
+			pollTicker.Reset(pollInterval)
 
 		case <-discoveryTicker.C:
 			runDiscoveryPass()
-
-		case <-heartbeatTicker.C:
-			hb, err := client.Heartbeat(ctx)
-			if err != nil {
-				stats.WANErrors.Add(1)
-				log.Printf("check-in failed (WAN offline?): %v", err)
-				continue
-			}
-			if hb.ClockStatus != "ok" {
-				log.Printf("WARNING: time drift=%ds (%s) — check NTP/chronyd", hb.ClockSkewSec, hb.ClockStatus)
-			}
-			if *autoUpdate && hb.TargetAgentVersion != "" && updater.NeedsUpdate(agentVersion, hb.TargetAgentVersion) {
-				log.Printf("opt-in auto-update triggered: v%s -> %s", agentVersion, hb.TargetAgentVersion)
-				if swapped, uErr := updater.ApplyUpdate(ctx, updateCfg, hb.TargetAgentVersion, hb.TargetAgentSHA256); uErr != nil {
-					log.Printf("auto-update aborted (active binary preserved): %v", uErr)
-				} else if swapped {
-					log.Printf("auto-update staged & swapped cleanly; exiting so systemd restarts into %s", hb.TargetAgentVersion)
-					return
-				}
-			}
-			if manifest == nil || hb.ManifestVersion > manifest.ManifestVersion {
-				prevDevices := make(map[string]struct{})
-				if manifest != nil {
-					for _, d := range manifest.Devices {
-						prevDevices[d.LogicalHostname] = struct{}{}
-					}
-				}
-				if m, _, mErr := client.RefreshManifest(ctx); mErr == nil && m != nil {
-					hasNewDevice := false
-					for _, d := range m.Devices {
-						if _, existed := prevDevices[d.LogicalHostname]; !existed {
-							hasNewDevice = true
-							break
-						}
-					}
-					manifest = m
-					if m.PollIntervalSec >= 60 {
-						newInterval := time.Duration(m.PollIntervalSec) * time.Second
-						if newInterval != pollInterval {
-							pollInterval = newInterval
-							pollTicker.Reset(pollInterval)
-							log.Printf("updated poll interval to %s", pollInterval)
-						}
-					}
-					log.Printf("refreshed manifest v%d (%d devices)", m.ManifestVersion, len(m.Devices))
-					if hasNewDevice {
-						log.Printf("newly assigned device(s) detected in manifest v%d; triggering immediate poll cycle", m.ManifestVersion)
-						runPollCycle()
-						pollTicker.Reset(pollInterval)
-					}
-				}
-			}
-			if replayed, dErr := client.DrainFIFO(ctx, 50); dErr != nil {
-				stats.WANErrors.Add(1)
-				log.Printf("sync paused after %d cycles: %v", replayed, dErr)
-			} else if replayed > 0 {
-				stats.SyncedCycles.Add(uint64(replayed))
-				stats.LastSyncEpoch.Store(time.Now().Unix())
-				log.Printf("synced %d buffered cycles to Central", replayed)
-			}
 
 		case <-pollTicker.C:
 			runPollCycle()

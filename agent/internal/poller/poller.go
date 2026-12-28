@@ -108,6 +108,7 @@ type DeviceSample struct {
 	LogicalHostname string            `json:"logical_hostname"`
 	Timestamp       int64             `json:"ts"`
 	PollDurationSec float64           `json:"poll_duration_sec,omitempty"`
+	SNMPReachable   *bool             `json:"snmp_reachable,omitempty"`
 	ICMP            *ICMPSample       `json:"icmp,omitempty"`
 	System          *SystemSample     `json:"system,omitempty"`
 	Inventory       *InventoryInfo    `json:"inventory,omitempty"`
@@ -391,8 +392,10 @@ func (c *EdgeCollector) pollSingleDevice(ctx context.Context, dev DeviceTarget, 
 	pollSNMP(dev, &sample)
 	sample.PollDurationSec = math.Round(time.Since(startedAt).Seconds()*100) / 100
 
-	if icmpLocalErr {
-		return sample, hasSNMPData(sample)
+	snmpOK := hasSNMPData(sample)
+	if !dev.ICMPEnabled || icmpLocalErr {
+		sample.SNMPReachable = &snmpOK
+		return sample, snmpOK
 	}
 	return sample, true
 }
@@ -549,16 +552,24 @@ func (c *EdgeCollector) pollSNMP(dev DeviceTarget, sample *DeviceSample) {
 		)
 	}
 
-	if res, err := client.Get(baseOIDs); err == nil {
+	if res, err := client.Get(baseOIDs); err == nil && res != nil {
 		sys := &SystemSample{}
 		inv := &InventoryInfo{}
+		gotSystem := false
 		for _, pdu := range res.Variables {
+			if isInvalidPDU(pdu) {
+				continue
+			}
 			oid := strings.TrimPrefix(pdu.Name, ".")
 			switch oid {
 			case "1.3.6.1.2.1.1.3.0":
 				sys.UptimeTicks = gosnmp.ToBigInt(pdu.Value).Uint64()
+				gotSystem = true
 			case "1.3.6.1.2.1.1.1.0":
 				inv.OS = detectOSFromDescr(asString(pdu.Value))
+				gotSystem = true
+			case "1.3.6.1.2.1.1.2.0":
+				gotSystem = true
 			case "1.3.6.1.2.1.47.1.1.1.1.13.1":
 				if s := asString(pdu.Value); s != "" {
 					inv.Hardware = s
@@ -569,13 +580,15 @@ func (c *EdgeCollector) pollSNMP(dev DeviceTarget, sample *DeviceSample) {
 				}
 			}
 		}
-		sample.System = sys
+		if gotSystem {
+			sample.System = sys
+		}
 		if dev.OSSNProbeEnabled && (inv.OS != "" || inv.Hardware != "" || inv.Serial != "") {
 			sample.Inventory = inv
 		}
 	}
 
-	// 2. Full IF-MIB 64-bit counters (octets, unicast pkts, errors, oper status)
+	// 2. Full IF-MIB 64-bit counters with automatic 32-bit fallback & NoSuchObject guard
 	for _, p := range dev.Ports {
 		oids := []string{
 			fmt.Sprintf("1.3.6.1.2.1.31.1.1.1.6.%d", p.IfIndex),  // ifHCInOctets
@@ -588,25 +601,49 @@ func (c *EdgeCollector) pollSNMP(dev DeviceTarget, sample *DeviceSample) {
 		}
 
 		res, err := client.Get(oids)
-		if err != nil || len(res.Variables) < 2 {
+		if err != nil || res == nil || len(res.Variables) < 2 {
 			continue
 		}
+
+		inPDU := res.Variables[0]
+		outPDU := res.Variables[1]
+		if isInvalidPDU(inPDU) || isInvalidPDU(outPDU) {
+			// Fallback to 32-bit IF-MIB counters for older/low-end devices without ifHC*
+			fbRes, fbErr := client.Get([]string{
+				fmt.Sprintf("1.3.6.1.2.1.2.2.1.10.%d", p.IfIndex), // ifInOctets
+				fmt.Sprintf("1.3.6.1.2.1.2.2.1.16.%d", p.IfIndex), // ifOutOctets
+			})
+			if fbErr != nil || fbRes == nil || len(fbRes.Variables) < 2 || isInvalidPDU(fbRes.Variables[0]) || isInvalidPDU(fbRes.Variables[1]) {
+				continue
+			}
+			inPDU = fbRes.Variables[0]
+			outPDU = fbRes.Variables[1]
+		}
+
 		ps := PortSample{
 			PortID:    p.PortID,
 			IfIndex:   p.IfIndex,
-			InOctets:  gosnmp.ToBigInt(res.Variables[0].Value).Uint64(),
-			OutOctets: gosnmp.ToBigInt(res.Variables[1].Value).Uint64(),
+			InOctets:  gosnmp.ToBigInt(inPDU.Value).Uint64(),
+			OutOctets: gosnmp.ToBigInt(outPDU.Value).Uint64(),
 		}
-		if len(res.Variables) >= 3 {
+		if len(res.Variables) >= 3 && !isInvalidPDU(res.Variables[2]) {
 			ps.OperStatus = int(gosnmp.ToBigInt(res.Variables[2].Value).Int64())
 		}
 		if len(res.Variables) >= 5 {
-			ps.InUcastPkts = gosnmp.ToBigInt(res.Variables[3].Value).Uint64()
-			ps.OutUcastPkt = gosnmp.ToBigInt(res.Variables[4].Value).Uint64()
+			if !isInvalidPDU(res.Variables[3]) {
+				ps.InUcastPkts = gosnmp.ToBigInt(res.Variables[3].Value).Uint64()
+			}
+			if !isInvalidPDU(res.Variables[4]) {
+				ps.OutUcastPkt = gosnmp.ToBigInt(res.Variables[4].Value).Uint64()
+			}
 		}
 		if len(res.Variables) >= 7 {
-			ps.InErrors = gosnmp.ToBigInt(res.Variables[5].Value).Uint64()
-			ps.OutErrors = gosnmp.ToBigInt(res.Variables[6].Value).Uint64()
+			if !isInvalidPDU(res.Variables[5]) {
+				ps.InErrors = gosnmp.ToBigInt(res.Variables[5].Value).Uint64()
+			}
+			if !isInvalidPDU(res.Variables[6]) {
+				ps.OutErrors = gosnmp.ToBigInt(res.Variables[6].Value).Uint64()
+			}
 		}
 		sample.Ports = append(sample.Ports, ps)
 	}
@@ -617,14 +654,18 @@ func (c *EdgeCollector) pollSNMP(dev DeviceTarget, sample *DeviceSample) {
 			continue
 		}
 		res, err := client.Get([]string{proc.OID})
-		if err != nil || len(res.Variables) == 0 {
+		if err != nil || res == nil || len(res.Variables) == 0 || isInvalidPDU(res.Variables[0]) {
+			continue
+		}
+		rawVal, ok := ParseSNMPFloat(res.Variables[0])
+		if !ok {
 			continue
 		}
 		prec := proc.Precision
 		if prec <= 0 {
 			prec = 1
 		}
-		usage := float64(gosnmp.ToBigInt(res.Variables[0].Value).Int64()) / float64(prec)
+		usage := rawVal / float64(prec)
 		sample.Processors = append(sample.Processors, ProcessorSample{
 			ProcessorID: proc.ProcessorID,
 			Type:        proc.Type,
@@ -645,7 +686,7 @@ func (c *EdgeCollector) pollSNMP(dev DeviceTarget, sample *DeviceSample) {
 			isTotal = true
 		}
 		res, err := client.Get([]string{mem.UsedOID, secondOID})
-		if err != nil || len(res.Variables) < 2 {
+		if err != nil || res == nil || len(res.Variables) < 2 || isInvalidPDU(res.Variables[0]) || isInvalidPDU(res.Variables[1]) {
 			continue
 		}
 		prec := uint64(mem.Precision)
@@ -672,16 +713,19 @@ func (c *EdgeCollector) pollSNMP(dev DeviceTarget, sample *DeviceSample) {
 		})
 	}
 
-	// 5. Health Sensors (temperature, optical DOM, voltage, fan, power) with scaling
+	// 5. Health Sensors (temperature, optical DOM, voltage, fan, power) with scaling & OctetString float support
 	for _, s := range dev.Sensors {
 		if s.OID == "" {
 			continue
 		}
 		res, err := client.Get([]string{s.OID})
-		if err != nil || len(res.Variables) == 0 {
+		if err != nil || res == nil || len(res.Variables) == 0 {
 			continue
 		}
-		rawVal := float64(gosnmp.ToBigInt(res.Variables[0].Value).Int64())
+		rawVal, ok := ParseSNMPFloat(res.Variables[0])
+		if !ok {
+			continue
+		}
 		sample.Sensors = append(sample.Sensors, SensorSample{
 			SensorID: s.SensorID,
 			Class:    s.Class,
@@ -821,6 +865,59 @@ func ScaleSensorValueWithFunc(raw, multiplier, divisor float64, userFunc string)
 	default:
 		return val
 	}
+}
+
+var floatTokenRegex = regexp.MustCompile(`^[+-]?\d+(?:\.\d+)?`)
+
+func isInvalidPDU(pdu gosnmp.SnmpPDU) bool {
+	if pdu.Value == nil {
+		return true
+	}
+	switch pdu.Type {
+	case gosnmp.NoSuchObject, gosnmp.NoSuchInstance, gosnmp.Null, gosnmp.EndOfMibView:
+		return true
+	default:
+		return false
+	}
+}
+
+// ParseSNMPFloat safely extracts a numeric float64 from integer, gauge, counter, float,
+// or OctetString sensor PDUs (e.g. "-18.42" or "42.5 C"), rejecting NoSuchObject/Null PDUs.
+func ParseSNMPFloat(pdu gosnmp.SnmpPDU) (float64, bool) {
+	if isInvalidPDU(pdu) {
+		return 0, false
+	}
+	switch v := pdu.Value.(type) {
+	case float32:
+		return float64(v), true
+	case float64:
+		return v, true
+	case []byte:
+		return parseStringFloat(string(v))
+	case string:
+		return parseStringFloat(v)
+	default:
+		if pdu.Type == gosnmp.OctetString {
+			return parseStringFloat(fmt.Sprintf("%v", v))
+		}
+		return float64(gosnmp.ToBigInt(pdu.Value).Int64()), true
+	}
+}
+
+func parseStringFloat(raw string) (float64, bool) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return 0, false
+	}
+	if f, err := strconv.ParseFloat(s, 64); err == nil && !math.IsNaN(f) && !math.IsInf(f, 0) {
+		return f, true
+	}
+	if tok := floatTokenRegex.FindString(s); tok != "" {
+		if f, err := strconv.ParseFloat(tok, 64); err == nil && !math.IsNaN(f) && !math.IsInf(f, 0) {
+			return f, true
+		}
+	}
+	return 0, false
 }
 
 func asString(v any) string {

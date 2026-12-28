@@ -78,9 +78,17 @@ final class LibreNmsNativeSyncService
         $hasPortOutDelta = $hasPortsTable && Schema::hasColumn('ports', 'ifOutOctets_delta');
         $hasPortInRate = $hasPortsTable && Schema::hasColumn('ports', 'ifInOctets_rate');
         $hasPortOutRate = $hasPortsTable && Schema::hasColumn('ports', 'ifOutOctets_rate');
+        $hasPortInErrPrev = $hasPortsTable && Schema::hasColumn('ports', 'ifInErrors_prev');
+        $hasPortOutErrPrev = $hasPortsTable && Schema::hasColumn('ports', 'ifOutErrors_prev');
+        $hasPortInErrDelta = $hasPortsTable && Schema::hasColumn('ports', 'ifInErrors_delta');
+        $hasPortOutErrDelta = $hasPortsTable && Schema::hasColumn('ports', 'ifOutErrors_delta');
+        $hasPortInErrRate = $hasPortsTable && Schema::hasColumn('ports', 'ifInErrors_rate');
+        $hasPortOutErrRate = $hasPortsTable && Schema::hasColumn('ports', 'ifOutErrors_rate');
         $hasPortPollPrev = $hasPortsTable && Schema::hasColumn('ports', 'poll_prev');
         $hasPortPollPeriod = $hasPortsTable && Schema::hasColumn('ports', 'poll_period');
-        $needsPortRateRead = $hasPortInPrev || $hasPortOutPrev || $hasPortInDelta || $hasPortOutDelta || $hasPortInRate || $hasPortOutRate || $hasPortPollPrev || $hasPortPollPeriod;
+        $needsPortRateRead = $hasPortInPrev || $hasPortOutPrev || $hasPortInDelta || $hasPortOutDelta || $hasPortInRate || $hasPortOutRate
+            || $hasPortInErrPrev || $hasPortOutErrPrev || $hasPortInErrDelta || $hasPortOutErrDelta || $hasPortInErrRate || $hasPortOutErrRate
+            || $hasPortPollPrev || $hasPortPollPeriod;
         $hasProcessorsTable = Schema::hasTable('processors');
         $hasMempoolsTable = Schema::hasTable('mempools');
         $hasSensorsTable = Schema::hasTable('sensors');
@@ -235,10 +243,17 @@ final class LibreNmsNativeSyncService
                         ];
 
                         if ($needsPortRateRead) {
+                            $readCols = ['ifInOctets', 'ifOutOctets', 'poll_time'];
+                            if ($hasPortInErrPrev || $hasPortInErrDelta || $hasPortInErrRate) {
+                                $readCols[] = 'ifInErrors';
+                            }
+                            if ($hasPortOutErrPrev || $hasPortOutErrDelta || $hasPortOutErrRate) {
+                                $readCols[] = 'ifOutErrors';
+                            }
                             $existingPort = DB::table('ports')
                                 ->where('port_id', $portId)
                                 ->where('device_id', $deviceId)
-                                ->first(['ifInOctets', 'ifOutOctets', 'poll_time']);
+                                ->first($readCols);
 
                             if ($existingPort !== null) {
                                 $prevIn = (int) ($existingPort->ifInOctets ?? 0);
@@ -272,6 +287,40 @@ final class LibreNmsNativeSyncService
                                     }
                                     if ($hasPortOutRate) {
                                         $portDbUpdates['ifOutOctets_rate'] = (int) round($outDelta / $period);
+                                    }
+                                }
+
+                                if (isset($port['in_errors'])) {
+                                    $inErr = (int) $port['in_errors'];
+                                    $prevInErr = (int) ($existingPort->ifInErrors ?? 0);
+                                    if ($hasPortInErrPrev) {
+                                        $portDbUpdates['ifInErrors_prev'] = $prevInErr;
+                                    }
+                                    if ($period > 0) {
+                                        $inErrDelta = $inErr >= $prevInErr ? ($inErr - $prevInErr) : 0;
+                                        if ($hasPortInErrDelta) {
+                                            $portDbUpdates['ifInErrors_delta'] = $inErrDelta;
+                                        }
+                                        if ($hasPortInErrRate) {
+                                            $portDbUpdates['ifInErrors_rate'] = (int) round($inErrDelta / $period);
+                                        }
+                                    }
+                                }
+
+                                if (isset($port['out_errors'])) {
+                                    $outErr = (int) $port['out_errors'];
+                                    $prevOutErr = (int) ($existingPort->ifOutErrors ?? 0);
+                                    if ($hasPortOutErrPrev) {
+                                        $portDbUpdates['ifOutErrors_prev'] = $prevOutErr;
+                                    }
+                                    if ($period > 0) {
+                                        $outErrDelta = $outErr >= $prevOutErr ? ($outErr - $prevOutErr) : 0;
+                                        if ($hasPortOutErrDelta) {
+                                            $portDbUpdates['ifOutErrors_delta'] = $outErrDelta;
+                                        }
+                                        if ($hasPortOutErrRate) {
+                                            $portDbUpdates['ifOutErrors_rate'] = (int) round($outErrDelta / $period);
+                                        }
                                     }
                                 }
                             }
@@ -470,6 +519,13 @@ final class LibreNmsNativeSyncService
                         }
                         if ($hasStatusReasonColumn) {
                             $deviceUpdates['status_reason'] = '';
+                        }
+                    } elseif (array_key_exists('snmp_reachable', $sample) && $sample['snmp_reachable'] === false) {
+                        if ($hasStatusColumn) {
+                            $deviceUpdates['status'] = 0;
+                        }
+                        if ($hasStatusReasonColumn) {
+                            $deviceUpdates['status_reason'] = 'snmp';
                         }
                     }
                 }

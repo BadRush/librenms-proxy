@@ -42,7 +42,7 @@ final class EcosystemIntegrationTest extends TestCase
                 'last_chain_hash' => ProxyNode::GENESIS_HASH,
                 'status' => 'online',
                 'queued_batches' => 4,
-                'agent_version' => '0.8.1',
+                'agent_version' => '0.8.2',
                 'last_heartbeat_at' => now(),
             ]);
 

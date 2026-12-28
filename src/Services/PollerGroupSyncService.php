@@ -370,6 +370,65 @@ final class PollerGroupSyncService
         ];
     }
 
+    /**
+     * Ensure a minimal LibreNMS 26.11 STRICT-mode-compatible native `devices` row exists
+     * for a proxy-onboarded device (Shared-IP, CSV import, or Subnet Scan enrollment).
+     */
+    public function ensureNativeDeviceForProxy(
+        ProxyNode $node,
+        string $logicalHostname,
+        string $targetIp,
+        ?string $os = null,
+    ): ?int {
+        if (! Schema::hasTable('devices')) {
+            return null;
+        }
+
+        $pollerGroupId = $this->ensurePollerGroupForProxy($node)
+            ?? (int) config('librenms-proxy.poller_group_id', 99);
+
+        $existingId = DB::table('devices')->where('hostname', $logicalHostname)->value('device_id');
+        if ($existingId !== null) {
+            $updates = ['poller_group' => $pollerGroupId];
+            if (Schema::hasColumn('devices', 'overwrite_ip')) {
+                $updates['overwrite_ip'] = $targetIp;
+            }
+            if ($os !== null && $os !== '' && Schema::hasColumn('devices', 'os')) {
+                $currentOs = DB::table('devices')->where('device_id', (int) $existingId)->value('os');
+                if (! is_string($currentOs) || trim($currentOs) === '' || strtolower(trim($currentOs)) === 'generic') {
+                    $updates['os'] = substr($os, 0, 32);
+                }
+            }
+            DB::table('devices')->where('device_id', (int) $existingId)->update($updates);
+
+            return (int) $existingId;
+        }
+
+        $insert = [
+            'hostname' => substr($logicalHostname, 0, 128),
+        ];
+        if (Schema::hasColumn('devices', 'poller_group')) {
+            $insert['poller_group'] = $pollerGroupId;
+        }
+        if (Schema::hasColumn('devices', 'overwrite_ip')) {
+            $insert['overwrite_ip'] = $targetIp;
+        }
+        if (Schema::hasColumn('devices', 'status_reason')) {
+            $insert['status_reason'] = '';
+        }
+        if (Schema::hasColumn('devices', 'status')) {
+            $insert['status'] = 1;
+        }
+        if (Schema::hasColumn('devices', 'os')) {
+            $insert['os'] = ($os !== null && $os !== '') ? substr($os, 0, 32) : 'generic';
+        }
+        if (Schema::hasColumn('devices', 'type')) {
+            $insert['type'] = 'network';
+        }
+
+        return (int) DB::table('devices')->insertGetId($insert);
+    }
+
     public function formatGroupName(ProxyNode $node): string
     {
         return sprintf('Proxy: %s (%s)', $node->name, $node->site_code);

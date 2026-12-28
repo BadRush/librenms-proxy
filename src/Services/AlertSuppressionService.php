@@ -251,13 +251,14 @@ final class AlertSuppressionService
             return null;
         }
 
-        $startVal = $this->formatNativeTimestamp($reference);
-        $endVal = $this->formatNativeTimestamp($reference->copy()->addDays(max(1, $node->retention_days)));
+        // LibreNMS 26.11 AlertSchedule::scopeIsActive() compares start/end against CarbonImmutable::now('UTC')
+        $startUtc = $reference->copy()->utc()->toDateTimeString();
+        $endUtc = $reference->copy()->addDays(max(1, $node->retention_days))->utc()->toDateTimeString();
 
         $scheduleId = (int) DB::table('alert_schedule')->insertGetId([
             'recurring' => 0,
-            'start' => $startVal,
-            'end' => $endVal,
+            'start' => $startUtc,
+            'end' => $endUtc,
             'title' => sprintf('Proxy WAN Down: %s (%s)', $node->name, $node->site_code),
             'notes' => 'Auto-managed by librenms-proxy while branch WAN link is unreachable.',
             'behavior' => 1, // Skip alerts (LibreNMS MaintenanceBehavior::SKIP_ALERTS)
@@ -282,9 +283,10 @@ final class AlertSuppressionService
             return;
         }
 
+        // Subtract 1s because LibreNMS AlertSchedule::scopeIsActive() uses inclusive `end >= now('UTC')`
         DB::table('alert_schedule')
             ->where('schedule_id', $scheduleId)
-            ->update(['end' => $this->formatNativeTimestamp($reference)]);
+            ->update(['end' => $reference->copy()->subSecond()->utc()->toDateTimeString()]);
     }
 
     private function writeNativeEventlog(?int $deviceId, string $message, string $type, int $severity, CarbonInterface $timestamp): void

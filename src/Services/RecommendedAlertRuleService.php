@@ -28,8 +28,8 @@ final class RecommendedAlertRuleService
             [
                 'name' => 'Proxy WAN Unreachable',
                 'severity' => 'critical',
-                'query' => "SELECT * FROM proxy_nodes,devices WHERE (devices.device_id = ? AND devices.poller_group = proxy_nodes.poller_group_id) AND proxy_nodes.status = 'offline' AND devices.device_id = (SELECT MIN(d2.device_id) FROM devices d2 WHERE d2.poller_group = proxy_nodes.poller_group_id)",
-                'notes' => 'Fires a single critical alert per branch proxy when its WAN heartbeat times out (child device alerts are automatically muted via alert_schedule).',
+                'query' => "SELECT * FROM proxy_nodes,devices WHERE (devices.device_id = ? AND devices.poller_group = 0 AND devices.disabled = 0) AND proxy_nodes.status = 'offline' AND devices.device_id = (SELECT MIN(d2.device_id) FROM devices d2 WHERE d2.poller_group = 0 AND d2.disabled = 0)",
+                'notes' => 'Fires a single critical alert anchored on Master (poller_group = 0, never muted by branch alert_schedule) when any branch proxy WAN heartbeat times out.',
                 'extra' => [
                     'mute' => false,
                     'count' => '1',
@@ -43,8 +43,8 @@ final class RecommendedAlertRuleService
             [
                 'name' => 'Proxy Ingest Batch Failed',
                 'severity' => 'warning',
-                'query' => "SELECT * FROM proxy_ingest_batches,proxy_nodes,devices WHERE (devices.device_id = ? AND devices.poller_group = proxy_nodes.poller_group_id AND proxy_ingest_batches.proxy_node_id = proxy_nodes.id) AND proxy_ingest_batches.status = 'failed' AND devices.device_id = (SELECT MIN(d2.device_id) FROM devices d2 WHERE d2.poller_group = proxy_nodes.poller_group_id)",
-                'notes' => 'Alerts NOC when a queued outbox batch permanently fails decoding or replay. Inspect via `php artisan librenms-proxy:health` and Events & Sync tab.',
+                'query' => "SELECT * FROM proxy_ingest_batches,proxy_nodes,devices WHERE (devices.device_id = ? AND devices.poller_group = 0 AND devices.disabled = 0 AND proxy_ingest_batches.proxy_node_id = proxy_nodes.id) AND proxy_ingest_batches.status = 'failed' AND devices.device_id = (SELECT MIN(d2.device_id) FROM devices d2 WHERE d2.poller_group = 0 AND d2.disabled = 0)",
+                'notes' => 'Alerts NOC (anchored on Master poller_group = 0) when a queued outbox batch permanently fails decoding or replay. Inspect via `php artisan librenms-proxy:health` and Events & Sync tab.',
                 'extra' => [
                     'mute' => false,
                     'count' => '1',
@@ -122,8 +122,16 @@ final class RecommendedAlertRuleService
         $existing = 0;
 
         foreach ($this->definitions() as $def) {
-            $exists = DB::table('alert_rules')->where('name', $def['name'])->exists();
-            if ($exists) {
+            $existingRow = DB::table('alert_rules')->where('name', $def['name'])->first(['id', 'query']);
+            if ($existingRow !== null) {
+                // Upgrade legacy self-deadlocking branch-anchored query to Master anchor automatically
+                if (is_string($existingRow->query ?? null) && str_contains($existingRow->query, 'devices.poller_group = proxy_nodes.poller_group_id')) {
+                    $update = ['query' => $def['query']];
+                    if ($hasNotesCol) {
+                        $update['notes'] = $def['notes'];
+                    }
+                    DB::table('alert_rules')->where('id', (int) $existingRow->id)->update($update);
+                }
                 $existing++;
 
                 continue;

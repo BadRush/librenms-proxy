@@ -180,39 +180,39 @@ flowchart LR
 
 ---
 
-## Core Production Audit Fixes (Target Pre-`v0.8.0`)
+## Core Production Audit Fixes (`v0.8.2` — Selesai & Terverifikasi)
 
-Hasil audit kode PHP/Go terhadap schema & source code **`librenms/librenms:26.11.0`** mengidentifikasi 9 perbaikan inti yang perlu diselesaikan + dilengkapi regression tests sebelum rilis `v0.8.0`:
+Hasil audit kode PHP/Go terhadap schema & source code **`librenms/librenms:26.11.0`** mengidentifikasi 9 perbaikan inti yang seluruhnya telah diselesaikan + dilengkapi regression tests:
 
 ### CRITICAL
-- [ ] **#1 Timezone `alert_schedule` UTC (`src/Services/AlertSuppressionService.php`):**
-  LibreNMS 26.11 `AlertSchedule::scopeIsActive()` membandingkan `start`/`end` terhadap `CarbonImmutable::now('UTC')`. Ubah penulisan `start` & `end` (saat open & close maintenance) ke `->copy()->utc()->toDateTimeString()` agar server non-UTC tidak mengalami keterlambatan aktivasi.
-- [ ] **#2 Self-deadlock Alert Rule `'Proxy WAN Unreachable'` (`src/Services/RecommendedAlertRuleService.php`):**
-  LibreNMS `AlertRules::run()` men-skip seluruh rule pada device yang sedang masuk `alert_schedule` (`MaintenanceBehavior::SkipAlerts`). Arahkan anchor evaluasi `'Proxy WAN Unreachable'` & `'Proxy Ingest Batch Failed'` ke device Master (`poller_group = 0`, tidak pernah masuk maintenance window cabang).
-- [ ] **#3 Auto-create row native `devices` untuk onboarding Shared-IP, CSV Import, & Subnet Scan (`src/Http/Controllers/ProxyUiController.php`, `src/Services/BulkDeviceOnboardingService.php`):**
-  Saat `devices.hostname` belum ada, otomatis buat row minimal di tabel native `devices` (kompatibel STRICT mode LibreNMS 26.11: `hostname = logical_hostname`, `overwrite_ip = target_ip`, `poller_group = $pollerGroupId`, `status_reason = ''`, tanpa kolom SNMP legacy yang sudah di-drop di 26.11) lalu ikat `device_id` ke `ProxyDeviceMap`.
-- [ ] **#4 Hitung kolom rate/delta bandwidth pada tabel native `ports` (`src/Services/LibreNmsNativeSyncService.php`):**
-  Selain `ifInOctets`/`ifOutOctets`/`poll_time`, hitung dan perbarui `ifInOctets_prev`, `ifInOctets_delta`, `ifInOctets_rate`, `ifOutOctets_prev`, `ifOutOctets_delta`, `ifOutOctets_rate`, `ifInErrors_rate`, `ifOutErrors_rate`, `poll_prev`, dan `poll_period` (aman terhadap counter wrap/reset) agar kolom traffic bps UI LibreNMS & alert utilisasi port berfungsi.
+- [x] **#1 Timezone `alert_schedule` UTC (`src/Services/AlertSuppressionService.php`):**
+  LibreNMS 26.11 `AlertSchedule::scopeIsActive()` membandingkan `start`/`end` terhadap `CarbonImmutable::now('UTC')`. Penulisan `start` & `end` (saat open & close maintenance) menggunakan `->copy()->utc()->toDateTimeString()`.
+- [x] **#2 Self-deadlock Alert Rule `'Proxy WAN Unreachable'` (`src/Services/RecommendedAlertRuleService.php`):**
+  Anchor evaluasi `'Proxy WAN Unreachable'` & `'Proxy Ingest Batch Failed'` diarahkan ke device Master (`poller_group = 0`, `disabled = 0`) + auto-upgrade query legacy saat re-install.
+- [x] **#3 Auto-create row native `devices` untuk onboarding Shared-IP, CSV Import, & Subnet Scan (`src/Services/PollerGroupSyncService.php`, `src/Http/Controllers/ProxyUiController.php`, `src/Services/BulkDeviceOnboardingService.php`):**
+  Otomatis membuat row minimal kompatibel STRICT mode LibreNMS 26.11 (`hostname`, `overwrite_ip`, `poller_group`, `status_reason = ''`) dan mengikat `device_id` ke `ProxyDeviceMap`.
+- [x] **#4 Hitung kolom rate/delta bandwidth & error pada tabel native `ports` (`src/Services/LibreNmsNativeSyncService.php`):**
+  Memperbarui `ifInOctets_*`, `ifOutOctets_*`, `ifInErrors_*`, `ifOutErrors_*`, `poll_prev`, dan `poll_period` secara counter-wrap safe.
 
 ### HIGH
-- [ ] **#5 Go Agent Poller (`agent/internal/poller/poller.go` & `src/Services/LibreNmsNativeSyncService.php`):**
-  - Deteksi DOWN untuk device SNMP-only (`icmp_enabled = false`) saat SNMP gagal total + sinkronkan `devices.status` / `status_reason = 'snmp'` di Central.
-  - Guard `NoSuchObject` / `NoSuchInstance` / `Null` pada polling port, CPU, mempool, dan sensor agar tidak menulis `0` palsu ke RRD/DB.
-  - Fallback 32-bit `ifInOctets` (`.1.3.6.1.2.1.2.2.1.10`) / `ifOutOctets` (`.1.3.6.1.2.1.2.2.1.16`) ketika 64-bit `ifHC*` tidak tersedia.
-  - Parse nilai sensor OctetString float (mis. `"-18.42"`) selain integer/gauge.
-- [ ] **#6 Go Agent Discovery (`agent/internal/relay/relay.go`):**
-  - `executeGenericWalkPlan()`: fallback ke `client.Get([]string{base})` jika `BulkWalk` kosong agar scalar OID berakhiran `.0` dari `os_discovery/*.yaml` tertangkap.
-  - `discoverSensors()`: gunakan nilai signed `Int64` (bukan `pduUint64`) agar nilai sensor negatif tidak rusak.
-- [ ] **#7 Pisahkan Heartbeat loop dari Poll/Discovery/Scan (`agent/cmd/librenms-proxy-agent/main.go`):**
-  Jalankan `heartbeatTicker` (30s) secara non-blocking / terpisah dari `pollTicker` dan `discoveryTicker` (termasuk subnet scan `/24`) agar Central tidak salah menandai proxy `offline` saat beban polling tinggi.
-- [ ] **#8 Perbaiki Opt-In Auto-Update (`agent/internal/updater/updater.go`, `agent/cmd/librenms-proxy-agent/main.go`, `deploy/install-proxy.sh`):**
-  - Gunakan HTTP client khusus updater dengan timeout memadai (`180s`, bukan `15s` dari `client.HTTP`).
-  - Dukung fallback `CentralBaseURL` (`/api/proxy/v1/agent-binary/{arch}` + `.sha256`) sebelum GitHub Releases untuk cabang intranet/air-gapped.
-  - Sesuaikan path/izin systemd di `install-proxy.sh` agar mode opt-in `--auto-update` tidak terblokir `ProtectSystem=strict` pada `/usr/local/bin`.
+- [x] **#5 Go Agent Poller (`agent/internal/poller/poller.go` & `src/Services/LibreNmsNativeSyncService.php`):**
+  - Deteksi DOWN untuk device SNMP-only (`icmp_enabled = false`) via `snmp_reachable = false` -> `devices.status = 0`, `status_reason = 'snmp'`.
+  - Guard `NoSuchObject` / `NoSuchInstance` / `Null` / `EndOfMibView` pada polling port, CPU, mempool, dan sensor.
+  - Fallback 32-bit `ifInOctets`/`ifOutOctets` ketika 64-bit `ifHC*` tidak tersedia.
+  - Parse nilai sensor OctetString float (`ParseSNMPFloat`).
+- [x] **#6 Go Agent Discovery (`agent/internal/relay/relay.go`):**
+  - `executeGenericWalkPlan()`: fallback ke `client.Get` jika `BulkWalk` kosong agar scalar `.0` OID dari `os_discovery/*.yaml` tertangkap.
+  - `discoverSensors()`: gunakan nilai signed `Int64` agar suhu negatif tidak rusak.
+- [x] **#7 Pisahkan Heartbeat loop dari Poll/Discovery/Scan (`agent/cmd/librenms-proxy-agent/main.go`):**
+  Goroutine khusus `heartbeatTicker` (30s) non-blocking terpisah dari `pollTicker` dan `discoveryTicker`/subnet scan `/24`.
+- [x] **#8 Perbaiki Opt-In Auto-Update (`agent/internal/updater/updater.go`, `agent/cmd/librenms-proxy-agent/main.go`, `deploy/install-proxy.sh`):**
+  - HTTP client khusus updater ber-timeout `>= 180s` (mewarisi TLS/CA/mTLS transport).
+  - Prioritas `CentralBaseURL` mirror (`/api/proxy/v1/agent-binary/{arch}` + `.sha256`) sebelum fallback ke GitHub Releases.
+  - Binary systemd ditempatkan di `/var/lib/librenms-proxy/bin/librenms-proxy-agent` (dalam `ReadWritePaths=/var/lib/librenms-proxy`) dengan symlink `/usr/local/bin/librenms-proxy-agent`.
 
 ### MEDIUM
-- [ ] **#9 Konsistensi recovery state pada `POST /ingest` (`src/Http/Controllers/ProxyApiController.php`):**
-  Panggil `AlertSuppressionService::markRecoveredIfOffline($lockedNode)` ketika `ingest()` menerima batch dari proxy yang masih berstatus `offline` / `alerts_suppressed = true` agar `alert_schedule` langsung ditutup dan `ProxyRecovered` ter-dispatch tanpa menunggu heartbeat berikutnya.
+- [x] **#9 Konsistensi recovery state pada `POST /ingest` (`src/Http/Controllers/ProxyApiController.php`):**
+  Memanggil `AlertSuppressionService::markRecoveredIfOffline($lockedNode)` saat `ingest()` menerima batch dari proxy `offline`/`alerts_suppressed`.
 
 ---
 

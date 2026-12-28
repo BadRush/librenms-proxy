@@ -293,22 +293,11 @@ final class ProxyUiController
 
         /** @var ProxyNode $node */
         $node = ProxyNode::query()->findOrFail((int) $validated['proxy_node_id']);
-        $pollerGroupId = $this->pollerGroupSync->ensurePollerGroupForProxy($node)
-            ?? (int) config('librenms-proxy.poller_group_id', 99);
-
-        $nativeDeviceId = null;
-        if (Schema::hasTable('devices')) {
-            $existingId = DB::table('devices')->where('hostname', $validated['logical_hostname'])->value('device_id');
-            if ($existingId !== null) {
-                $nativeDeviceId = (int) $existingId;
-                DB::table('devices')
-                    ->where('device_id', $nativeDeviceId)
-                    ->update([
-                        'overwrite_ip' => $validated['target_ip'],
-                        'poller_group' => $pollerGroupId,
-                    ]);
-            }
-        }
+        $nativeDeviceId = $this->pollerGroupSync->ensureNativeDeviceForProxy(
+            $node,
+            $validated['logical_hostname'],
+            $validated['target_ip'],
+        );
 
         $credentials = $validated['snmp_version'] === 'v3'
             ? array_filter([

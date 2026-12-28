@@ -174,11 +174,25 @@ final class ProxyUiTest extends TestCase
                 ->assertSessionHas('proxy_notice', 'Recommended alert rules synced: 2 created, 0 already installed.');
 
             self::assertSame(2, DB::table('alert_rules')->count());
+            // Verify Master-anchored queries (zero self-deadlock on muted branch poller_group)
+            $wanRule = DB::table('alert_rules')->where('name', 'Proxy WAN Unreachable')->first();
+            self::assertNotNull($wanRule);
+            self::assertStringContainsString('devices.poller_group = 0', (string) $wanRule->query);
+            self::assertStringNotContainsString('devices.poller_group = proxy_nodes.poller_group_id', (string) $wanRule->query);
 
-            // Calling a second time must be 100% idempotent (0 created, 2 already installed)
+            // Legacy branch-anchored rule is automatically upgraded in-place on re-install
+            DB::table('alert_rules')->where('name', 'Proxy WAN Unreachable')->update([
+                'query' => "SELECT * FROM proxy_nodes,devices WHERE (devices.device_id = ? AND devices.poller_group = proxy_nodes.poller_group_id) AND proxy_nodes.status = 'offline'",
+            ]);
+
+            // Calling a second time must be 100% idempotent (0 created, 2 already installed) and heal legacy query
             $this->post('/plugins/librenms-proxy/alert-rules/install')
                 ->assertRedirect('/plugins/librenms-proxy?tab=settings')
                 ->assertSessionHas('proxy_notice', 'Recommended alert rules synced: 0 created, 2 already installed.');
+
+            $healedWanRule = DB::table('alert_rules')->where('name', 'Proxy WAN Unreachable')->first();
+            self::assertNotNull($healedWanRule);
+            self::assertStringContainsString('devices.poller_group = 0', (string) $healedWanRule->query);
 
             self::assertSame(2, DB::table('alert_rules')->count());
 

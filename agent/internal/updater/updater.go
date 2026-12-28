@@ -80,42 +80,53 @@ func ApplyUpdate(ctx context.Context, cfg Config, targetVersion, expectedSHA256 
 		return false, errors.New("updater: BinaryPath is required")
 	}
 
-	httpClient := cfg.HTTPClient
-	if httpClient == nil {
-		httpClient = &http.Client{Timeout: 60 * time.Second}
-	}
+	httpClient := buildUpdaterHTTPClient(cfg.HTTPClient)
 
 	arch := runtime.GOARCH
 	binName := fmt.Sprintf("librenms-proxy-agent-linux-%s", arch)
 	tag := "v" + strings.TrimLeft(strings.TrimSpace(targetVersion), "vV")
 
-	binURL, sumsURL := resolveDownloadURLs(cfg, tag, arch, binName)
+	sources := resolveDownloadSources(cfg, tag, arch, binName)
 
-	// 1. Download expected SHA-256 checksum (mandatory!)
-	remoteSum, err := fetchExpectedSHA256(ctx, httpClient, sumsURL, binName)
-	if err != nil {
-		return false, fmt.Errorf("updater: checksum fetch failed (update aborted): %w", err)
-	}
-
-	expected := strings.ToLower(strings.TrimSpace(expectedSHA256))
-	if expected != "" && !strings.EqualFold(expected, remoteSum) {
-		return false, fmt.Errorf("updater: target_agent_sha256 (%s) disagrees with SHA256SUMS (%s)", expected, remoteSum)
-	}
-
-	// 2. Download binary to temporary `.new` file alongside current binary
+	// 1. Download expected SHA-256 checksum & binary from first reachable mirror (Central mirror -> GitHub Releases)
 	newPath := cfg.BinaryPath + ".new"
 	prevPath := cfg.BinaryPath + ".prev"
 	_ = os.Remove(newPath)
 
-	actualSum, err := downloadAndHash(ctx, httpClient, binURL, newPath)
-	if err != nil {
+	expected := strings.ToLower(strings.TrimSpace(expectedSHA256))
+	var lastErr error
+	downloaded := false
+
+	for _, src := range sources {
+		remoteSum, err := fetchExpectedSHA256(ctx, httpClient, src.sumsURL, binName)
+		if err != nil {
+			lastErr = fmt.Errorf("checksum fetch failed from %s: %w", src.sumsURL, err)
+			continue
+		}
+
+		if expected != "" && !strings.EqualFold(expected, remoteSum) {
+			return false, fmt.Errorf("updater: target_agent_sha256 (%s) disagrees with SHA256SUMS (%s)", expected, remoteSum)
+		}
+
 		_ = os.Remove(newPath)
-		return false, fmt.Errorf("updater: binary download failed: %w", err)
+		actualSum, err := downloadAndHash(ctx, httpClient, src.binURL, newPath)
+		if err != nil {
+			_ = os.Remove(newPath)
+			lastErr = fmt.Errorf("binary download failed from %s: %w", src.binURL, err)
+			continue
+		}
+
+		if !strings.EqualFold(actualSum, remoteSum) {
+			_ = os.Remove(newPath)
+			return false, fmt.Errorf("updater: SHA-256 mismatch (expected=%s, actual=%s)", remoteSum, actualSum)
+		}
+
+		downloaded = true
+		break
 	}
 
-	if !strings.EqualFold(actualSum, remoteSum) {
-		_ = os.Remove(newPath)
-		return false, fmt.Errorf("updater: SHA-256 mismatch (expected=%s, actual=%s)", remoteSum, actualSum)
+	if !downloaded {
+		return false, fmt.Errorf("updater: all download mirrors failed: %w", lastErr)
 	}
 
 	if err := os.Chmod(newPath, 0o755); err != nil {
@@ -160,18 +171,55 @@ func Rollback(binaryPath string) error {
 	return nil
 }
 
-func resolveDownloadURLs(cfg Config, tag, arch, binName string) (string, string) {
+type downloadSource struct {
+	binURL  string
+	sumsURL string
+}
+
+const minUpdaterTimeout = 180 * time.Second
+
+func buildUpdaterHTTPClient(base *http.Client) *http.Client {
+	if base == nil {
+		return &http.Client{Timeout: minUpdaterTimeout}
+	}
+	timeout := base.Timeout
+	if timeout < minUpdaterTimeout {
+		timeout = minUpdaterTimeout
+	}
+	return &http.Client{
+		Transport:     base.Transport,
+		CheckRedirect: base.CheckRedirect,
+		Jar:           base.Jar,
+		Timeout:       timeout,
+	}
+}
+
+func resolveDownloadSources(cfg Config, tag, arch, binName string) []downloadSource {
 	if strings.TrimSpace(cfg.DownloadBaseURL) != "" {
 		base := strings.TrimRight(cfg.DownloadBaseURL, "/")
-		return base + "/" + binName, base + "/SHA256SUMS"
+		return []downloadSource{{binURL: base + "/" + binName, sumsURL: base + "/SHA256SUMS"}}
 	}
+
+	var sources []downloadSource
+	if central := strings.TrimRight(strings.TrimSpace(cfg.CentralBaseURL), "/"); central != "" {
+		centralBin := fmt.Sprintf("%s/api/proxy/v1/agent-binary/%s", central, arch)
+		sources = append(sources, downloadSource{
+			binURL:  centralBin,
+			sumsURL: centralBin + ".sha256",
+		})
+	}
+
 	repo := strings.TrimSpace(cfg.Repo)
 	if repo == "" {
 		repo = "BadRush/librenms-proxy"
 	}
-	base := fmt.Sprintf("https://github.com/%s/releases/download/%s", repo, tag)
-	_ = arch
-	return base + "/" + binName, base + "/SHA256SUMS"
+	ghBase := fmt.Sprintf("https://github.com/%s/releases/download/%s", repo, tag)
+	sources = append(sources, downloadSource{
+		binURL:  ghBase + "/" + binName,
+		sumsURL: ghBase + "/SHA256SUMS",
+	})
+
+	return sources
 }
 
 func fetchExpectedSHA256(ctx context.Context, client *http.Client, sumsURL, binName string) (string, error) {
@@ -191,16 +239,32 @@ func fetchExpectedSHA256(ctx context.Context, client *http.Client, sumsURL, binN
 	if err != nil {
 		return "", err
 	}
-	for _, line := range strings.Split(string(raw), "\n") {
+	lines := strings.Split(strings.TrimSpace(string(raw)), "\n")
+	for _, line := range lines {
 		fields := strings.Fields(strings.TrimSpace(line))
 		if len(fields) >= 2 && (fields[1] == binName || strings.HasSuffix(fields[1], "/"+binName)) {
 			sum := strings.ToLower(fields[0])
-			if len(sum) == 64 {
+			if isHexSHA256(sum) {
 				return sum, nil
 			}
 		}
 	}
+	// Support single-artifact `.sha256` endpoints (`<64-hex>` or `<64-hex>  <filename>`)
+	if len(lines) == 1 {
+		fields := strings.Fields(strings.TrimSpace(lines[0]))
+		if len(fields) >= 1 && isHexSHA256(fields[0]) {
+			return strings.ToLower(fields[0]), nil
+		}
+	}
 	return "", fmt.Errorf("no SHA-256 entry found for %s", binName)
+}
+
+func isHexSHA256(s string) bool {
+	if len(s) != 64 {
+		return false
+	}
+	_, err := hex.DecodeString(s)
+	return err == nil
 }
 
 func downloadAndHash(ctx context.Context, client *http.Client, binURL, destPath string) (string, error) {

@@ -293,3 +293,46 @@ func TestPollSingleDeviceFallsBackToSNMPOnlyOnLocalPingExecError(t *testing.T) {
 		t.Fatalf("expected reachable=false with ICMP status=0 on network RTO, got up=%v icmp=%+v", up2, s2.ICMP)
 	}
 }
+
+func TestParseSNMPFloatAndSNMPOnlyDownDetection(t *testing.T) {
+	// Valid integer & OctetString float sensors
+	if v, ok := ParseSNMPFloat(gosnmp.SnmpPDU{Type: gosnmp.Integer, Value: -55}); !ok || v != -55 {
+		t.Fatalf("expected -55, got v=%v ok=%v", v, ok)
+	}
+	if v, ok := ParseSNMPFloat(gosnmp.SnmpPDU{Type: gosnmp.OctetString, Value: []byte(" -18.42 ")}); !ok || v != -18.42 {
+		t.Fatalf("expected -18.42, got v=%v ok=%v", v, ok)
+	}
+	if v, ok := ParseSNMPFloat(gosnmp.SnmpPDU{Type: gosnmp.OctetString, Value: []byte("42.5 C")}); !ok || v != 42.5 {
+		t.Fatalf("expected 42.5, got v=%v ok=%v", v, ok)
+	}
+
+	// Must reject NoSuchObject, NoSuchInstance, Null, and non-numeric strings (never emit fake 0)
+	for _, bad := range []gosnmp.SnmpPDU{
+		{Type: gosnmp.NoSuchObject, Value: nil},
+		{Type: gosnmp.NoSuchInstance, Value: nil},
+		{Type: gosnmp.Null, Value: nil},
+		{Type: gosnmp.EndOfMibView, Value: nil},
+		{Type: gosnmp.OctetString, Value: []byte("N/A")},
+	} {
+		if v, ok := ParseSNMPFloat(bad); ok {
+			t.Fatalf("expected invalid PDU %+v to be rejected, got v=%v", bad, v)
+		}
+	}
+
+	// SNMP-only device (ICMPEnabled=false) with total SNMP failure must report reachable=false & snmp_reachable=false
+	c := NewEdgeCollectorWithWorkers(1*time.Second, 1)
+	c.snmpPollFn = func(_ DeviceTarget, _ *DeviceSample) {}
+	dev := DeviceTarget{
+		DeviceMapID:     99,
+		LogicalHostname: "snmp-only-sw01",
+		TargetIP:        "10.50.0.1",
+		ICMPEnabled:     false,
+	}
+	sample, reachable := c.pollSingleDevice(context.Background(), dev, 1700000000)
+	if reachable {
+		t.Fatalf("expected SNMP-only device with no SNMP response to be marked unreachable")
+	}
+	if sample.SNMPReachable == nil || *sample.SNMPReachable {
+		t.Fatalf("expected sample.SNMPReachable=false, got %+v", sample.SNMPReachable)
+	}
+}
