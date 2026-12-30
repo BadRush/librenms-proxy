@@ -64,3 +64,37 @@ func TestHeartbeatDeliversAndClearsUpdateEventTelemetry(t *testing.T) {
 		t.Fatalf("expected update_event omitted on second heartbeat, got %+v", received[1])
 	}
 }
+
+func TestHeartbeatIncludesCycleTimingTelemetry(t *testing.T) {
+	q, err := storage.Open(filepath.Join(t.TempDir(), "buf.db"), "uuid-2", "secret-2", 14, 256)
+	if err != nil {
+		t.Fatalf("open queue: %v", err)
+	}
+	defer q.Close()
+
+	var body map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"status":"ok","clock_status":"ok","manifest_version":1}`))
+	}))
+	defer srv.Close()
+
+	c := NewClient(srv.URL, "uuid-2", "tok-2", "0.9.4", q)
+	c.HTTP = srv.Client()
+	c.SetCycleTelemetry(4800, 300)
+
+	if _, err := c.Heartbeat(context.Background()); err != nil {
+		t.Fatalf("heartbeat failed: %v", err)
+	}
+
+	if got, ok := body["last_poll_duration_ms"].(float64); !ok || int64(got) != 4800 {
+		t.Fatalf("expected last_poll_duration_ms=4800, got %+v", body["last_poll_duration_ms"])
+	}
+	if got, ok := body["last_cycle_delta_sec"].(float64); !ok || int64(got) != 300 {
+		t.Fatalf("expected last_cycle_delta_sec=300, got %+v", body["last_cycle_delta_sec"])
+	}
+}

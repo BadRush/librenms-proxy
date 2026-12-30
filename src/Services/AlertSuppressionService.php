@@ -287,6 +287,69 @@ final class AlertSuppressionService
         $this->writeNativeEventlog(null, $message, 'proxy', $nativeSev, $reference);
     }
 
+    /**
+     * Record a heartbeat-danger warning when an edge proxy poll cycle approaches the
+     * 600s LibreNMS RRD heartbeat (poll_took > 120s or cycle_delta > 450s), deduplicated
+     * with a 15-minute cooldown per proxy so 30s heartbeats do not spam event tables.
+     */
+    public function recordSlowPollCycleWarning(
+        ProxyNode $node,
+        ?int $pollDurationMs,
+        ?int $cycleDeltaSec,
+        ?Carbon $now = null,
+    ): bool {
+        $pollWarnMs = max(1000, (int) config('librenms-proxy.poll_duration_warn_ms', 120000));
+        $deltaWarnSec = max(60, (int) config('librenms-proxy.cycle_delta_warn_seconds', 450));
+
+        $slowPoll = $pollDurationMs !== null && $pollDurationMs > $pollWarnMs;
+        $slowDelta = $cycleDeltaSec !== null && $cycleDeltaSec > $deltaWarnSec;
+        if (! $slowPoll && ! $slowDelta) {
+            return false;
+        }
+
+        $reference = $now ?? now();
+        $cooldownCutoff = $reference->getTimestamp() - 900;
+
+        $recentlyLogged = ProxyOfflineEvent::query()
+            ->where('proxy_node_id', $node->id)
+            ->where('event_type', 'poll_cycle_slow')
+            ->where('occurred_at', '>=', $cooldownCutoff)
+            ->exists();
+
+        if ($recentlyLogged) {
+            return false;
+        }
+
+        $pollSec = $pollDurationMs !== null ? round($pollDurationMs / 1000, 1) : 0.0;
+        $deltaSec = $cycleDeltaSec ?? 0;
+
+        $message = sprintf(
+            'Slow poll cycle on proxy %s (%s): poll_took=%.1fs, cycle_delta=%ds (approaching 600s RRD heartbeat).',
+            $node->name,
+            $node->site_code,
+            $pollSec,
+            $deltaSec,
+        );
+
+        ProxyOfflineEvent::query()->create([
+            'proxy_node_id' => $node->id,
+            'event_type' => 'poll_cycle_slow',
+            'severity' => 'warning',
+            'occurred_at' => $reference->getTimestamp(),
+            'message' => $message,
+            'context' => [
+                'last_poll_duration_ms' => $pollDurationMs,
+                'last_cycle_delta_sec' => $cycleDeltaSec,
+                'poll_duration_warn_ms' => $pollWarnMs,
+                'cycle_delta_warn_seconds' => $deltaWarnSec,
+            ],
+        ]);
+
+        $this->writeNativeEventlog(null, $message, 'proxy', 4, $reference);
+
+        return true;
+    }
+
     private function openNativeMaintenanceWindow(ProxyNode $node, CarbonInterface $reference): ?int
     {
         if (

@@ -8,6 +8,7 @@ use BadRush\Proxy\Models\ProxyDeviceMap;
 use BadRush\Proxy\Models\ProxyDiscoveryJob;
 use BadRush\Proxy\Models\ProxyNode;
 use Illuminate\Database\Eloquent\Collection;
+use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Schema;
 
@@ -95,11 +96,87 @@ final class ReverseSnmpRelayService
         $count = 0;
 
         foreach ($maps as $map) {
+            if (! $force && $this->isInFailureBackoff($map)) {
+                continue;
+            }
             $this->enqueueForDevice($map, 'scheduled');
             $count++;
         }
 
         return $count;
+    }
+
+    /**
+     * Exponential backoff schedule for repeatedly failing discovery jobs per device:
+     * 1st failure -> 15m, 2nd -> 30m, 3rd -> 60m, 4th+ -> 360m (6h).
+     */
+    public function calculateFailureBackoffMinutes(int $consecutiveFailures): int
+    {
+        return match (true) {
+            $consecutiveFailures <= 0 => 0,
+            $consecutiveFailures === 1 => 15,
+            $consecutiveFailures === 2 => 30,
+            $consecutiveFailures === 3 => 60,
+            default => 360,
+        };
+    }
+
+    /**
+     * Count consecutive failed discovery jobs since the most recent completed job for this device.
+     */
+    public function consecutiveFailureCount(ProxyDeviceMap $map): int
+    {
+        /** @var Collection<int, ProxyDiscoveryJob> $recent */
+        $recent = ProxyDiscoveryJob::query()
+            ->where('proxy_device_map_id', $map->id)
+            ->whereIn('status', [ProxyDiscoveryJob::STATUS_COMPLETED, ProxyDiscoveryJob::STATUS_FAILED])
+            ->orderByDesc('id')
+            ->limit(10)
+            ->get(['id', 'status', 'completed_at', 'created_at']);
+
+        $failures = 0;
+        foreach ($recent as $job) {
+            if ($job->status === ProxyDiscoveryJob::STATUS_FAILED) {
+                $failures++;
+            } else {
+                break;
+            }
+        }
+
+        return $failures;
+    }
+
+    /**
+     * Returns true when a device is still inside its exponential failure cooldown window
+     * after consecutive failed discovery attempts. Manual triggers bypass this backoff.
+     */
+    public function isInFailureBackoff(ProxyDeviceMap $map, ?Carbon $now = null): bool
+    {
+        $failures = $this->consecutiveFailureCount($map);
+        if ($failures <= 0) {
+            return false;
+        }
+
+        /** @var ProxyDiscoveryJob|null $latestFailed */
+        $latestFailed = ProxyDiscoveryJob::query()
+            ->where('proxy_device_map_id', $map->id)
+            ->where('status', ProxyDiscoveryJob::STATUS_FAILED)
+            ->orderByDesc('id')
+            ->first(['id', 'completed_at', 'created_at']);
+
+        if ($latestFailed === null) {
+            return false;
+        }
+
+        $failedAt = $latestFailed->completed_at ?? $latestFailed->created_at;
+        if ($failedAt === null) {
+            return false;
+        }
+
+        $reference = $now ?? now();
+        $backoffMinutes = $this->calculateFailureBackoffMinutes($failures);
+
+        return $reference->lessThan($failedAt->copy()->addMinutes($backoffMinutes));
     }
 
     /**

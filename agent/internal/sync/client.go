@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/BadRush/librenms-proxy/agent/internal/crypto"
@@ -41,9 +42,22 @@ type Client struct {
 	HTTP               *http.Client
 	Queue              *storage.Queue
 
-	wasOffline     bool
-	updateEventMu  sync.Mutex
-	pendingUpdateE *updater.UpdateEvent
+	wasOffline         bool
+	updateEventMu      sync.Mutex
+	pendingUpdateE     *updater.UpdateEvent
+	lastPollDurationMs atomic.Int64
+	lastCycleDeltaSec  atomic.Int64
+}
+
+// SetCycleTelemetry stores the most recent poll cycle duration (ms) and wall-clock delta (sec)
+// so Heartbeat can report RRD heartbeat-risk telemetry to Central.
+func (c *Client) SetCycleTelemetry(pollDurationMs, cycleDeltaSec int64) {
+	if pollDurationMs >= 0 {
+		c.lastPollDurationMs.Store(pollDurationMs)
+	}
+	if cycleDeltaSec >= 0 {
+		c.lastCycleDeltaSec.Store(cycleDeltaSec)
+	}
 }
 
 // SetPendingUpdateEvent attaches a self-update outcome to be delivered on the next Heartbeat.
@@ -197,6 +211,12 @@ func (c *Client) Heartbeat(ctx context.Context) (*HeartbeatResponse, error) {
 		"queued_batches": queued,
 		"sqlite_bytes":   c.Queue.SizeBytes(),
 		"agent_version":  c.AgentVersion,
+	}
+	if pollMs := c.lastPollDurationMs.Load(); pollMs > 0 {
+		payload["last_poll_duration_ms"] = pollMs
+	}
+	if deltaSec := c.lastCycleDeltaSec.Load(); deltaSec > 0 {
+		payload["last_cycle_delta_sec"] = deltaSec
 	}
 
 	c.updateEventMu.Lock()

@@ -206,17 +206,27 @@ type Collector interface {
 
 // EdgeCollector performs concurrent local ICMP and SNMPv2c/v3 polling on branch devices.
 type EdgeCollector struct {
-	Timeout time.Duration
-	Workers int
+	Timeout       time.Duration
+	ProbeTimeout  time.Duration
+	DeviceTimeout time.Duration
+	Workers       int
 
-	mu              sync.Mutex
-	lastReachable   map[string]bool
-	lastBGPState    map[string]string
-	lastPingErrLog  time.Time
-	probeDeviceFn   func(ctx context.Context, dev DeviceTarget, now int64) (DeviceSample, bool)
-	icmpProbeFn     func(ctx context.Context, targetIP string) (ICMPSample, error)
-	snmpPollFn      func(dev DeviceTarget, sample *DeviceSample)
+	mu             sync.Mutex
+	lastReachable  map[string]bool
+	lastBGPState   map[string]string
+	lastPingErrLog time.Time
+	probeDeviceFn  func(ctx context.Context, dev DeviceTarget, now int64) (DeviceSample, bool)
+	icmpProbeFn    func(ctx context.Context, targetIP string) (ICMPSample, error)
+	snmpPollFn     func(dev DeviceTarget, sample *DeviceSample)
+	snmpPollCtxFn  func(ctx context.Context, dev DeviceTarget, sample *DeviceSample)
 }
+
+const (
+	defaultPollWorkers    = 4
+	maxPollWorkers        = 16
+	defaultDeviceTimeout  = 45 * time.Second
+	defaultSNMPProbeTimer = 2 * time.Second
+)
 
 func NewEdgeCollector(timeout time.Duration) *EdgeCollector {
 	return NewEdgeCollectorWithWorkers(timeout, 0)
@@ -228,24 +238,43 @@ func NewEdgeCollectorWithWorkers(timeout time.Duration, workers int) *EdgeCollec
 	}
 	c := &EdgeCollector{
 		Timeout:       timeout,
+		ProbeTimeout:  defaultSNMPProbeTimer,
+		DeviceTimeout: defaultDeviceTimeout,
 		Workers:       workers,
 		lastReachable: make(map[string]bool),
 		lastBGPState:  make(map[string]string),
 	}
 	c.probeDeviceFn = c.pollSingleDevice
 	c.icmpProbeFn = c.probeICMP
-	c.snmpPollFn = c.pollSNMP
+	c.snmpPollCtxFn = c.pollSNMP
 	return c
 }
 
 func (c *EdgeCollector) effectiveWorkers(manifest Manifest) int {
 	if c.Workers > 0 {
+		if c.Workers > maxPollWorkers {
+			return maxPollWorkers
+		}
 		return c.Workers
 	}
 	if strings.EqualFold(manifest.Tier, "full") {
-		return 32
+		return maxPollWorkers
 	}
-	return 8
+	return defaultPollWorkers
+}
+
+func (c *EdgeCollector) effectiveDeviceTimeout() time.Duration {
+	if c.DeviceTimeout > 0 {
+		return c.DeviceTimeout
+	}
+	return defaultDeviceTimeout
+}
+
+func (c *EdgeCollector) effectiveProbeTimeout() time.Duration {
+	if c.ProbeTimeout > 0 {
+		return c.ProbeTimeout
+	}
+	return defaultSNMPProbeTimer
 }
 
 // PollAll polls all devices in the manifest using a bounded worker pool while preserving
@@ -275,13 +304,16 @@ func (c *EdgeCollector) PollAll(ctx context.Context, manifest Manifest, now int6
 	jobs := make(chan job, n)
 	results := make(chan result, n)
 
+	deviceTimeout := c.effectiveDeviceTimeout()
 	var wg sync.WaitGroup
 	for i := 0; i < workers; i++ {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
 			for j := range jobs {
-				sample, reachable := c.probeDeviceFn(ctx, j.dev, now)
+				devCtx, devCancel := context.WithTimeout(ctx, deviceTimeout)
+				sample, reachable := c.probeDeviceFn(devCtx, j.dev, now)
+				devCancel()
 				results <- result{
 					idx:       j.idx,
 					dev:       j.dev,
@@ -385,16 +417,20 @@ func (c *EdgeCollector) pollSingleDevice(ctx context.Context, dev DeviceTarget, 
 		}
 	}
 
-	pollSNMP := c.snmpPollFn
-	if pollSNMP == nil {
-		pollSNMP = c.pollSNMP
+	if c.snmpPollFn != nil {
+		c.snmpPollFn(dev, &sample)
+	} else {
+		pollSNMP := c.snmpPollCtxFn
+		if pollSNMP == nil {
+			pollSNMP = c.pollSNMP
+		}
+		pollSNMP(ctx, dev, &sample)
 	}
-	pollSNMP(dev, &sample)
 	sample.PollDurationSec = math.Round(time.Since(startedAt).Seconds()*100) / 100
 
 	snmpOK := hasSNMPData(sample)
+	sample.SNMPReachable = &snmpOK
 	if !dev.ICMPEnabled || icmpLocalErr {
-		sample.SNMPReachable = &snmpOK
 		return sample, snmpOK
 	}
 	return sample, true
@@ -531,9 +567,44 @@ func parsePingOutput(text string, defaultCount int) ICMPSample {
 	}
 }
 
-func (c *EdgeCollector) pollSNMP(dev DeviceTarget, sample *DeviceSample) {
+func (c *EdgeCollector) pollSNMP(ctx context.Context, dev DeviceTarget, sample *DeviceSample) {
+	if ctx.Err() != nil {
+		return
+	}
+
+	// 0. Fast-fail SNMP reachability probe (single-OID sysUpTime.0, timeout=2s, retries=1 => <= 4s).
+	// Prevents devices missing the proxy IP in their SNMP allow-list from burning ~125s+ on OID walks.
+	probeClient := BuildSNMPProbeClient(dev, c.effectiveProbeTimeout())
+	probeClient.Context = ctx
+	if err := probeClient.Connect(); err != nil {
+		return
+	}
+	probeRes, probeErr := probeClient.Get([]string{"1.3.6.1.2.1.1.3.0"})
+	_ = probeClient.Conn.Close()
+	if probeErr != nil || probeRes == nil || len(probeRes.Variables) == 0 || probeRes.Error != gosnmp.NoError {
+		return
+	}
+
+	var probeUptime uint64
+	gotProbeUptime := false
+	if !isInvalidPDU(probeRes.Variables[0]) {
+		probeUptime = gosnmp.ToBigInt(probeRes.Variables[0].Value).Uint64()
+		gotProbeUptime = true
+	}
+
+	if ctx.Err() != nil {
+		if gotProbeUptime {
+			sample.System = &SystemSample{UptimeTicks: probeUptime}
+		}
+		return
+	}
+
 	client := BuildSNMPClient(dev, c.Timeout)
+	client.Context = ctx
 	if err := client.Connect(); err != nil {
+		if gotProbeUptime {
+			sample.System = &SystemSample{UptimeTicks: probeUptime}
+		}
 		return
 	}
 	defer func() { _ = client.Conn.Close() }()
@@ -553,9 +624,9 @@ func (c *EdgeCollector) pollSNMP(dev DeviceTarget, sample *DeviceSample) {
 	}
 
 	if res, err := client.Get(baseOIDs); err == nil && res != nil {
-		sys := &SystemSample{}
+		sys := &SystemSample{UptimeTicks: probeUptime}
 		inv := &InventoryInfo{}
-		gotSystem := false
+		gotSystem := gotProbeUptime
 		for _, pdu := range res.Variables {
 			if isInvalidPDU(pdu) {
 				continue
@@ -586,10 +657,29 @@ func (c *EdgeCollector) pollSNMP(dev DeviceTarget, sample *DeviceSample) {
 		if dev.OSSNProbeEnabled && (inv.OS != "" || inv.Hardware != "" || inv.Serial != "") {
 			sample.Inventory = inv
 		}
+	} else if gotProbeUptime {
+		sample.System = &SystemSample{UptimeTicks: probeUptime}
+	}
+
+	const maxConsecutiveSNMPErrors = 3
+	consecutiveErrors := 0
+	abortDevice := func(err error) bool {
+		if ctx.Err() != nil {
+			return true
+		}
+		if err != nil {
+			consecutiveErrors++
+			return consecutiveErrors >= maxConsecutiveSNMPErrors
+		}
+		consecutiveErrors = 0
+		return false
 	}
 
 	// 2. Full IF-MIB 64-bit counters with automatic 32-bit fallback & NoSuchObject guard
 	for _, p := range dev.Ports {
+		if ctx.Err() != nil {
+			return
+		}
 		oids := []string{
 			fmt.Sprintf("1.3.6.1.2.1.31.1.1.1.6.%d", p.IfIndex),  // ifHCInOctets
 			fmt.Sprintf("1.3.6.1.2.1.31.1.1.1.10.%d", p.IfIndex), // ifHCOutOctets
@@ -601,6 +691,9 @@ func (c *EdgeCollector) pollSNMP(dev DeviceTarget, sample *DeviceSample) {
 		}
 
 		res, err := client.Get(oids)
+		if abortDevice(err) {
+			return
+		}
 		if err != nil || res == nil || len(res.Variables) < 2 {
 			continue
 		}
@@ -613,6 +706,9 @@ func (c *EdgeCollector) pollSNMP(dev DeviceTarget, sample *DeviceSample) {
 				fmt.Sprintf("1.3.6.1.2.1.2.2.1.10.%d", p.IfIndex), // ifInOctets
 				fmt.Sprintf("1.3.6.1.2.1.2.2.1.16.%d", p.IfIndex), // ifOutOctets
 			})
+			if abortDevice(fbErr) {
+				return
+			}
 			if fbErr != nil || fbRes == nil || len(fbRes.Variables) < 2 || isInvalidPDU(fbRes.Variables[0]) || isInvalidPDU(fbRes.Variables[1]) {
 				continue
 			}
@@ -650,10 +746,16 @@ func (c *EdgeCollector) pollSNMP(dev DeviceTarget, sample *DeviceSample) {
 
 	// 3. Processors / CPU OIDs
 	for _, proc := range dev.Processors {
+		if ctx.Err() != nil {
+			return
+		}
 		if proc.OID == "" {
 			continue
 		}
 		res, err := client.Get([]string{proc.OID})
+		if abortDevice(err) {
+			return
+		}
 		if err != nil || res == nil || len(res.Variables) == 0 || isInvalidPDU(res.Variables[0]) {
 			continue
 		}
@@ -676,6 +778,9 @@ func (c *EdgeCollector) pollSNMP(dev DeviceTarget, sample *DeviceSample) {
 
 	// 4. Mempools / RAM OIDs (supports used+free or hrstorage used+total)
 	for _, mem := range dev.Mempools {
+		if ctx.Err() != nil {
+			return
+		}
 		if mem.UsedOID == "" || (mem.FreeOID == "" && mem.TotalOID == "") {
 			continue
 		}
@@ -686,6 +791,9 @@ func (c *EdgeCollector) pollSNMP(dev DeviceTarget, sample *DeviceSample) {
 			isTotal = true
 		}
 		res, err := client.Get([]string{mem.UsedOID, secondOID})
+		if abortDevice(err) {
+			return
+		}
 		if err != nil || res == nil || len(res.Variables) < 2 || isInvalidPDU(res.Variables[0]) || isInvalidPDU(res.Variables[1]) {
 			continue
 		}
@@ -715,10 +823,16 @@ func (c *EdgeCollector) pollSNMP(dev DeviceTarget, sample *DeviceSample) {
 
 	// 5. Health Sensors (temperature, optical DOM, voltage, fan, power) with scaling & OctetString float support
 	for _, s := range dev.Sensors {
+		if ctx.Err() != nil {
+			return
+		}
 		if s.OID == "" {
 			continue
 		}
 		res, err := client.Get([]string{s.OID})
+		if abortDevice(err) {
+			return
+		}
 		if err != nil || res == nil || len(res.Variables) == 0 {
 			continue
 		}
@@ -737,6 +851,9 @@ func (c *EdgeCollector) pollSNMP(dev DeviceTarget, sample *DeviceSample) {
 
 	// 6. BGP4-MIB Peer Polling (state, updates, total messages, FSM established time)
 	for _, peer := range dev.BGPPeers {
+		if ctx.Err() != nil {
+			return
+		}
 		ip := strings.TrimSpace(peer.PeerIP)
 		if ip == "" {
 			continue
@@ -752,6 +869,9 @@ func (c *EdgeCollector) pollSNMP(dev DeviceTarget, sample *DeviceSample) {
 			fmt.Sprintf(".1.3.6.1.2.1.15.3.1.24.%s", ip), // bgpPeerInUpdateElapsedTime
 		}
 		res, err := client.Get(oids)
+		if abortDevice(err) {
+			return
+		}
 		if err != nil || res == nil || len(res.Variables) < 8 {
 			continue
 		}

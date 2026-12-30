@@ -14,14 +14,17 @@ import (
 
 // Stats holds lock-free operational counters exposed via /metrics and /healthz.
 type Stats struct {
-	PollCycles    atomic.Uint64
-	SyncedCycles  atomic.Uint64
-	DiscoveryJobs atomic.Uint64
-	WANErrors     atomic.Uint64
-	RateLimited   atomic.Uint64
-	Quarantined   atomic.Uint64
-	LastSyncEpoch atomic.Int64
-	StartedEpoch  int64
+	PollCycles         atomic.Uint64
+	SyncedCycles       atomic.Uint64
+	DiscoveryJobs      atomic.Uint64
+	WANErrors          atomic.Uint64
+	RateLimited        atomic.Uint64
+	Quarantined        atomic.Uint64
+	HeartbeatDanger    atomic.Uint64
+	LastSyncEpoch      atomic.Int64
+	LastPollDurationMs atomic.Int64
+	LastCycleDeltaSec  atomic.Int64
+	StartedEpoch       int64
 }
 
 func NewStats() *Stats {
@@ -38,14 +41,17 @@ func NewHandler(proxyUUID, version string, q *storage.Queue, stats *Stats) http.
 		quarantined, _ := q.QuarantineCount(ctx)
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]any{
-			"status":          "ok",
-			"version":         version,
-			"proxy_uuid":      proxyUUID,
-			"uptime_sec":      time.Now().Unix() - stats.StartedEpoch,
-			"queued_batches":  queued,
-			"quarantined":     quarantined,
-			"sqlite_bytes":    q.SizeBytes(),
-			"last_sync_epoch": stats.LastSyncEpoch.Load(),
+			"status":                "ok",
+			"version":               version,
+			"proxy_uuid":            proxyUUID,
+			"uptime_sec":            time.Now().Unix() - stats.StartedEpoch,
+			"queued_batches":        queued,
+			"quarantined":           quarantined,
+			"sqlite_bytes":          q.SizeBytes(),
+			"last_sync_epoch":       stats.LastSyncEpoch.Load(),
+			"last_poll_duration_ms": stats.LastPollDurationMs.Load(),
+			"last_cycle_delta_sec":  stats.LastCycleDeltaSec.Load(),
+			"heartbeat_danger":      stats.HeartbeatDanger.Load(),
 		})
 	})
 
@@ -88,6 +94,15 @@ func NewHandler(proxyUUID, version string, q *storage.Queue, stats *Stats) http.
 				"# HELP librenms_proxy_last_sync_epoch Unix timestamp of last successful sync to Central.\n"+
 				"# TYPE librenms_proxy_last_sync_epoch gauge\n"+
 				"librenms_proxy_last_sync_epoch %d\n"+
+				"# HELP librenms_proxy_last_poll_duration_ms Duration of the most recent local poll cycle in milliseconds.\n"+
+				"# TYPE librenms_proxy_last_poll_duration_ms gauge\n"+
+				"librenms_proxy_last_poll_duration_ms %d\n"+
+				"# HELP librenms_proxy_last_cycle_delta_seconds Wall-clock seconds between the last two local poll cycles.\n"+
+				"# TYPE librenms_proxy_last_cycle_delta_seconds gauge\n"+
+				"librenms_proxy_last_cycle_delta_seconds %d\n"+
+				"# HELP librenms_proxy_heartbeat_danger_total Total poll cycles exceeding 120s duration or 450s cycle delta.\n"+
+				"# TYPE librenms_proxy_heartbeat_danger_total counter\n"+
+				"librenms_proxy_heartbeat_danger_total %d\n"+
 				"# HELP librenms_proxy_go_alloc_bytes Current Go heap allocation in bytes.\n"+
 				"# TYPE librenms_proxy_go_alloc_bytes gauge\n"+
 				"librenms_proxy_go_alloc_bytes %d\n",
@@ -101,6 +116,9 @@ func NewHandler(proxyUUID, version string, q *storage.Queue, stats *Stats) http.
 			stats.WANErrors.Load(),
 			stats.RateLimited.Load(),
 			stats.LastSyncEpoch.Load(),
+			stats.LastPollDurationMs.Load(),
+			stats.LastCycleDeltaSec.Load(),
+			stats.HeartbeatDanger.Load(),
 			mem.Alloc,
 		)
 	})

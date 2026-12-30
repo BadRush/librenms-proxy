@@ -543,6 +543,7 @@ LIBRENMS_PROXY_TOKEN={{ $rot['bearer_token'] }}</pre>
                                             'bgp_peer_up_offline' => 'BGP Up',
                                             'agent_update_succeeded' => 'Agent Updated',
                                             'agent_update_rolled_back' => 'Update Rolled Back',
+                                            'poll_cycle_slow' => 'Slow Poll',
                                             'buffer_retention_pruned' => 'Buffer Pruned',
                                             'chain_reset' => 'Re-sync',
                                             default => $event->event_type,

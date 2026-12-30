@@ -2,10 +2,10 @@ package main
 
 import (
 	"context"
-	"encoding/json"
 	"flag"
 	"fmt"
 	"log"
+	"math"
 	"os"
 	"os/signal"
 	"strconv"
@@ -17,12 +17,13 @@ import (
 	"github.com/BadRush/librenms-proxy/agent/internal/poller"
 	"github.com/BadRush/librenms-proxy/agent/internal/relay"
 	"github.com/BadRush/librenms-proxy/agent/internal/scanner"
+	"github.com/BadRush/librenms-proxy/agent/internal/scheduler"
 	"github.com/BadRush/librenms-proxy/agent/internal/storage"
 	proxysync "github.com/BadRush/librenms-proxy/agent/internal/sync"
 	"github.com/BadRush/librenms-proxy/agent/internal/updater"
 )
 
-const agentVersion = "0.9.3"
+const agentVersion = "0.9.4"
 
 func main() {
 	showVersion := flag.Bool("version", false, "Print agent version and exit")
@@ -33,7 +34,10 @@ func main() {
 	dbPath := flag.String("db", envOrDefault("LIBRENMS_PROXY_DB", "/var/lib/librenms-proxy/buffer.db"), "Local SQLite WAL buffer path")
 	retentionDays := flag.Int("retention-days", 14, "Offline local buffer retention in days")
 	maxDiskMB := flag.Int("max-disk-mb", 2048, "Maximum local buffer disk usage in MB")
-	workers := flag.Int("workers", 0, "Concurrent poll workers (0 = auto: 8 micro / 32 full)")
+	defaultWorkers := envIntOrDefault("LIBRENMS_PROXY_POLL_WORKERS", envIntOrDefault("LIBRENMS_PROXY_WORKERS", 4))
+	workers := flag.Int("workers", defaultWorkers, "Concurrent poll workers (default 4, max 16; 0 = auto: 4 micro / 16 full)")
+	deviceTimeoutSec := flag.Int("device-timeout", envIntOrDefault("LIBRENMS_PROXY_DEVICE_TIMEOUT_SEC", 45), "Hard per-device poll deadline in seconds")
+	discoveryTimeoutSec := flag.Int("discovery-timeout", envIntOrDefault("LIBRENMS_PROXY_DISCOVERY_TIMEOUT_SEC", 60), "Hard per-job reverse discovery timeout in seconds")
 	metricsAddr := flag.String("metrics-addr", envOrDefault("LIBRENMS_PROXY_METRICS_ADDR", ""), "Optional local HTTP bind for /metrics & /healthz (e.g. 127.0.0.1:9199)")
 	caCert := flag.String("ca-cert", envOrDefault("LIBRENMS_PROXY_CA_CERT", ""), "Optional path to custom/private CA PEM certificate for Central HTTPS")
 	clientCert := flag.String("client-cert", envOrDefault("LIBRENMS_PROXY_CLIENT_CERT", ""), "Optional path to mTLS client certificate PEM")
@@ -87,6 +91,9 @@ func main() {
 		log.Printf("WARNING: quarantined permanently invalid batch seq=%d (%s)", seq, reason)
 	}
 	collector := poller.NewEdgeCollectorWithWorkers(3*time.Second, *workers)
+	if *deviceTimeoutSec > 0 {
+		collector.DeviceTimeout = time.Duration(*deviceTimeoutSec) * time.Second
+	}
 	discoveryExec := relay.NewExecutor(8 * time.Second)
 	subnetScanner := scanner.NewScanner()
 	if persistedEv := updater.LoadPendingEvent(execPath); persistedEv != nil {
@@ -183,7 +190,6 @@ func main() {
 	var (
 		manifestMu sync.RWMutex
 		manifest   *poller.Manifest
-		drainMu    sync.Mutex
 	)
 
 	getManifest := func() *poller.Manifest {
@@ -197,14 +203,6 @@ func main() {
 		manifestMu.Unlock()
 	}
 
-	drainSerialized := func(maxPerPass int) (int, error) {
-		if !drainMu.TryLock() {
-			return 0, nil
-		}
-		defer drainMu.Unlock()
-		return client.DrainFIFO(ctx, maxPerPass)
-	}
-
 	pollInterval := 300 * time.Second
 	if initialManifest, updated, err := client.RefreshManifest(ctx); err != nil {
 		log.Printf("initial manifest fetch deferred (offline mode): %v", err)
@@ -216,27 +214,30 @@ func main() {
 		log.Printf("loaded manifest v%d (%d devices, updated=%v)", initialManifest.ManifestVersion, len(initialManifest.Devices), updated)
 	}
 
-	pollTicker := time.NewTicker(pollInterval)
-	discoveryTicker := time.NewTicker(15 * time.Second)
-	defer pollTicker.Stop()
-	defer discoveryTicker.Stop()
+	discoveryJobTimeout := 60 * time.Second
+	if *discoveryTimeoutSec > 0 {
+		discoveryJobTimeout = time.Duration(*discoveryTimeoutSec) * time.Second
+	}
 
-	triggerPollCh := make(chan struct{}, 1)
-	intervalCh := make(chan time.Duration, 1)
-
-	runDiscoveryPass := func() {
-		pending, cErr := q.Count(ctx)
+	runDiscoveryPass := func(passCtx context.Context) {
+		pending, cErr := q.Count(passCtx)
 		if cErr != nil || pending > 0 {
 			return
 		}
 		for i := 0; i < 5; i++ {
-			job, pErr := client.PollDiscovery(ctx)
+			if passCtx.Err() != nil {
+				return
+			}
+			job, pErr := client.PollDiscovery(passCtx)
 			if pErr != nil || job == nil {
 				return
 			}
 			log.Printf("executing reverse SNMP discovery job #%d for %s (%s)", job.JobID, job.LogicalHostname, job.TargetIP)
-			res := discoveryExec.Execute(ctx, *job)
-			newVer, sErr := client.SubmitDiscoveryResult(ctx, res)
+			jobCtx, jobCancel := context.WithTimeout(passCtx, discoveryJobTimeout)
+			res := discoveryExec.Execute(jobCtx, *job)
+			jobCancel()
+
+			newVer, sErr := client.SubmitDiscoveryResult(passCtx, res)
 			if sErr != nil {
 				log.Printf("failed to submit discovery job #%d: %v", job.JobID, sErr)
 				return
@@ -244,16 +245,21 @@ func main() {
 			log.Printf("completed discovery job #%d (%s): %d ports, %d cpus, %d mempools, %d sensors (manifest v%d)",
 				job.JobID, res.Status, len(res.Ports), len(res.Processors), len(res.Mempools), len(res.Sensors), newVer)
 			stats.DiscoveryJobs.Add(1)
-			if m, _, mErr := client.RefreshManifest(ctx); mErr == nil && m != nil {
+			if m, _, mErr := client.RefreshManifest(passCtx); mErr == nil && m != nil {
 				setManifest(m)
 			}
 		}
 
 		// Also execute at most 1 outbound RFC1918 subnet scan when idle & queue empty
-		if scanJob, sErr := client.PollSubnetScan(ctx); sErr == nil && scanJob != nil {
+		if passCtx.Err() != nil {
+			return
+		}
+		if scanJob, sErr := client.PollSubnetScan(passCtx); sErr == nil && scanJob != nil {
 			log.Printf("executing RFC1918 subnet scan #%d (%s)", scanJob.ScanID, scanJob.CIDR)
-			scanRes := subnetScanner.Execute(ctx, *scanJob)
-			if cnt, subErr := client.SubmitSubnetScanResult(ctx, scanRes); subErr != nil {
+			scanCtx, scanCancel := context.WithTimeout(passCtx, discoveryJobTimeout)
+			scanRes := subnetScanner.Execute(scanCtx, *scanJob)
+			scanCancel()
+			if cnt, subErr := client.SubmitSubnetScanResult(passCtx, scanRes); subErr != nil {
 				log.Printf("failed to submit subnet scan #%d: %v", scanJob.ScanID, subErr)
 			} else {
 				log.Printf("completed subnet scan #%d (%s): %d candidate(s) reported", scanJob.ScanID, scanRes.Status, cnt)
@@ -261,44 +267,24 @@ func main() {
 		}
 	}
 
-	runPollCycle := func() {
-		m := getManifest()
-		if m == nil || len(m.Devices) == 0 {
-			return
-		}
-		now := time.Now().Unix()
-		batchPayload, err := collector.PollAll(ctx, *m, now)
-		if err != nil {
-			log.Printf("local poll error: %v", err)
-			return
-		}
-		raw, err := json.Marshal(batchPayload)
-		if err != nil {
-			log.Printf("marshal payload error: %v", err)
-			return
-		}
-		queued, err := q.Enqueue(ctx, now, raw)
-		if err != nil {
-			log.Printf("local WAL enqueue error: %v", err)
-			return
-		}
-		stats.PollCycles.Add(1)
-		log.Printf("buffered local poll seq=%d (%d devices)", queued.Seq, len(batchPayload.Samples))
+	runner := scheduler.New(scheduler.Config{
+		PollInterval:            pollInterval,
+		SyncRetryInterval:       30 * time.Second,
+		DiscoveryInterval:       15 * time.Second,
+		DiscoveryJobTimeout:     discoveryJobTimeout * 2,
+		MaxDiscoveryConcurrency: 2,
+		GetManifest:             getManifest,
+		Collector:               collector,
+		Enqueue:                 q.Enqueue,
+		Drain:                   client.DrainFIFO,
+		RunDiscovery:            runDiscoveryPass,
+		Stats:                   stats,
+		OnCycleComplete: func(cm scheduler.CycleMetrics) {
+			client.SetCycleTelemetry(cm.PollDuration.Milliseconds(), int64(math.Round(cm.CycleDelta.Seconds())))
+		},
+	})
 
-		drainMu.Lock()
-		replayed, dErr := client.DrainFIFO(ctx, 50)
-		drainMu.Unlock()
-		if dErr != nil {
-			stats.WANErrors.Add(1)
-			log.Printf("central unreachable; cycle seq=%d safely stored locally (%v)", queued.Seq, dErr)
-		} else if replayed > 0 {
-			stats.SyncedCycles.Add(uint64(replayed))
-			stats.LastSyncEpoch.Store(time.Now().Unix())
-			log.Printf("synced %d cycles to Central (latest seq=%d)", replayed, queued.Seq)
-		}
-	}
-
-	// Dedicated non-blocking Heartbeat goroutine decoupled from slow SNMP polls and /24 subnet scans
+	// Dedicated non-blocking Heartbeat goroutine decoupled from SNMP polls, sync, and discovery
 	var wg sync.WaitGroup
 	wg.Add(1)
 	go func() {
@@ -350,75 +336,39 @@ func main() {
 						}
 						setManifest(m)
 						if m.PollIntervalSec >= 60 {
-							select {
-							case intervalCh <- time.Duration(m.PollIntervalSec) * time.Second:
-							default:
-							}
+							runner.UpdatePollInterval(time.Duration(m.PollIntervalSec) * time.Second)
 						}
 						log.Printf("refreshed manifest v%d (%d devices)", m.ManifestVersion, len(m.Devices))
 						if hasNewDevice {
 							log.Printf("newly assigned device(s) detected in manifest v%d; triggering immediate poll cycle", m.ManifestVersion)
-							select {
-							case triggerPollCh <- struct{}{}:
-							default:
-							}
+							runner.TriggerPoll()
 						}
 					}
 				}
 
-				if replayed, dErr := drainSerialized(50); dErr != nil {
-					stats.WANErrors.Add(1)
-					log.Printf("sync paused after %d cycles: %v", replayed, dErr)
-				} else if replayed > 0 {
-					stats.SyncedCycles.Add(uint64(replayed))
-					stats.LastSyncEpoch.Store(time.Now().Unix())
-					log.Printf("synced %d buffered cycles to Central", replayed)
-				}
+				// Wake decoupled async sync goroutine in case buffered cycles are waiting
+				runner.TriggerSync()
 			}
 		}
 	}()
 
-	// Run one discovery check on startup if online & queue empty
-	runDiscoveryPass()
-
 	// Fast initial poll on startup (guarded by 60s SQLite cooldown to avoid rapid restart-loop spam)
+	runInitialPoll := false
 	if m := getManifest(); m != nil && len(m.Devices) > 0 {
 		const startupPollCooldownSec = 60
 		lastPoll, lpErr := q.LastPollEpoch(ctx)
 		elapsed := time.Now().Unix() - lastPoll
 		if lpErr != nil || lastPoll == 0 || elapsed >= startupPollCooldownSec {
-			runPollCycle()
-			pollTicker.Reset(pollInterval)
+			runInitialPoll = true
 		} else {
 			log.Printf("deferring initial startup poll (last poll %ds ago < %ds cooldown)", elapsed, startupPollCooldownSec)
 		}
 	}
 
-	for {
-		select {
-		case <-ctx.Done():
-			log.Println("shutting down librenms-proxy-agent cleanly")
-			wg.Wait()
-			return
-
-		case newInterval := <-intervalCh:
-			if newInterval >= 60*time.Second && newInterval != pollInterval {
-				pollInterval = newInterval
-				pollTicker.Reset(pollInterval)
-				log.Printf("updated poll interval to %s", pollInterval)
-			}
-
-		case <-triggerPollCh:
-			runPollCycle()
-			pollTicker.Reset(pollInterval)
-
-		case <-discoveryTicker.C:
-			runDiscoveryPass()
-
-		case <-pollTicker.C:
-			runPollCycle()
-		}
-	}
+	// Run decoupled fixed-rate poller, async sync worker, and background discovery loops until shutdown
+	runner.Run(ctx, runInitialPoll, true)
+	log.Println("shutting down librenms-proxy-agent cleanly")
+	wg.Wait()
 }
 
 func envOrDefault(key, fallback string) string {

@@ -47,6 +47,8 @@ return [
     |--------------------------------------------------------------------------
     */
     'heartbeat_timeout_seconds' => (int) env('LIBRENMS_PROXY_HEARTBEAT_TIMEOUT', 180),
+    'poll_duration_warn_ms' => (int) env('LIBRENMS_PROXY_POLL_DURATION_WARN_MS', 120000),
+    'cycle_delta_warn_seconds' => (int) env('LIBRENMS_PROXY_CYCLE_DELTA_WARN_SECONDS', 450),
     'default_poll_interval_seconds' => (int) env('LIBRENMS_PROXY_POLL_INTERVAL', 300),
     'default_retention_days' => (int) env('LIBRENMS_PROXY_RETENTION_DAYS', 14),
     'default_max_disk_mb' => (int) env('LIBRENMS_PROXY_MAX_DISK_MB', 2048),
@@ -90,7 +92,7 @@ return [
     */
     'agent_binary_dir' => env('LIBRENMS_PROXY_AGENT_BINARY_DIR'),
     'agent_docker_image' => env('LIBRENMS_PROXY_AGENT_IMAGE', 'ghcr.io/badrush/librenms-proxy-agent:latest'),
-    'recommended_agent_version' => env('LIBRENMS_PROXY_RECOMMENDED_AGENT_VERSION', '0.9.3'),
+    'recommended_agent_version' => env('LIBRENMS_PROXY_RECOMMENDED_AGENT_VERSION', '0.9.4'),
     // Opt-in remote self-update target announced on /heartbeat (empty = disabled)
     'auto_update_target_version' => env('LIBRENMS_PROXY_AUTO_UPDATE_TARGET_VERSION', ''),
     'auto_update_target_sha256' => env('LIBRENMS_PROXY_AUTO_UPDATE_TARGET_SHA256', ''),

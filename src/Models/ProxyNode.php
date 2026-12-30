@@ -33,6 +33,8 @@ use Illuminate\Support\Carbon;
  * @property int $queued_batches
  * @property int $sqlite_bytes
  * @property int $last_clock_skew_sec
+ * @property int|null $last_poll_duration_ms
+ * @property int|null $last_cycle_delta_sec
  * @property string|null $agent_version
  * @property string $update_policy
  * @property Carbon|null $last_heartbeat_at
@@ -83,6 +85,8 @@ class ProxyNode extends Model
         'queued_batches',
         'sqlite_bytes',
         'last_clock_skew_sec',
+        'last_poll_duration_ms',
+        'last_cycle_delta_sec',
         'agent_version',
         'update_policy',
         'last_heartbeat_at',
@@ -114,6 +118,8 @@ class ProxyNode extends Model
             'queued_batches' => 'integer',
             'sqlite_bytes' => 'integer',
             'last_clock_skew_sec' => 'integer',
+            'last_poll_duration_ms' => 'integer',
+            'last_cycle_delta_sec' => 'integer',
             'token_grace_until' => 'datetime',
             'last_heartbeat_at' => 'datetime',
             'offline_since' => 'datetime',

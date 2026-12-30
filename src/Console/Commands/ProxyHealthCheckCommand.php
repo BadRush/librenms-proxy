@@ -50,6 +50,16 @@ final class ProxyHealthCheckCommand extends Command
                 })
                 ->count()
             : 0;
+        $pollWarnMs = max(1000, (int) config('librenms-proxy.poll_duration_warn_ms', 120000));
+        $deltaWarnSec = max(60, (int) config('librenms-proxy.cycle_delta_warn_seconds', 450));
+        $slowPollProxies = ($tablesOk && Schema::hasColumn('proxy_nodes', 'last_poll_duration_ms'))
+            ? ProxyNode::query()
+                ->where(static function ($q) use ($pollWarnMs, $deltaWarnSec): void {
+                    $q->where('last_poll_duration_ms', '>', $pollWarnMs)
+                        ->orWhere('last_cycle_delta_sec', '>', $deltaWarnSec);
+                })
+                ->count()
+            : 0;
         $queuedDiscoveries = $tablesOk
             ? ProxyDiscoveryJob::query()->whereIn('status', [ProxyDiscoveryJob::STATUS_QUEUED, ProxyDiscoveryJob::STATUS_DISPATCHED])->count()
             : 0;
@@ -91,6 +101,7 @@ final class ProxyHealthCheckCommand extends Command
             'devices_enabled' => $devicesTotal,
             'pending_cycles' => $pendingCycles,
             'drifting_proxies' => $driftingProxies,
+            'slow_poll_proxies' => $slowPollProxies,
             'queued_discovery_jobs' => $queuedDiscoveries,
             'queued_ingest_batches' => $queuedIngestBatches,
             'failed_ingest_batches' => $failedIngestBatches,
@@ -117,6 +128,7 @@ final class ProxyHealthCheckCommand extends Command
                 ['Queued Outbox Batches', (string) $queuedIngestBatches],
                 ['Failed Ingest Batches', (string) $failedIngestBatches],
                 ['Time Drift Proxies', (string) $driftingProxies],
+                ['Slow Poll Proxies', (string) $slowPollProxies],
                 ['Active Discovery Jobs', (string) $queuedDiscoveries],
             ],
         );

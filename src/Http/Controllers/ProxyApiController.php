@@ -20,6 +20,7 @@ use BadRush\Proxy\Services\ProxyQueueDrainService;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Schema;
 
 final class ProxyApiController
 {
@@ -40,6 +41,8 @@ final class ProxyApiController
             'queued_batches' => ['nullable', 'integer', 'min:0', 'max:4294967295'],
             'sqlite_bytes' => ['nullable', 'integer', 'min:0'],
             'agent_version' => ['nullable', 'string', 'max:32'],
+            'last_poll_duration_ms' => ['nullable', 'integer', 'min:0', 'max:86400000'],
+            'last_cycle_delta_sec' => ['nullable', 'integer', 'min:0', 'max:86400'],
             'update_event' => ['nullable', 'array'],
             'update_event.status' => ['required_with:update_event', 'in:succeeded,rolled_back'],
             'update_event.from_version' => ['nullable', 'string', 'max:32'],
@@ -57,14 +60,30 @@ final class ProxyApiController
             (int) config('librenms-proxy.clock_skew_reject_seconds', 60),
         );
 
-        $node->forceFill([
+        $nodeUpdate = [
             'queued_batches' => (int) ($validated['queued_batches'] ?? 0),
             'sqlite_bytes' => (int) ($validated['sqlite_bytes'] ?? 0),
             'agent_version' => (string) ($validated['agent_version'] ?? ''),
             'last_clock_skew_sec' => $skew['skew_sec'],
-        ]);
+        ];
+        $lastPollDurationMs = array_key_exists('last_poll_duration_ms', $validated) && $validated['last_poll_duration_ms'] !== null
+            ? (int) $validated['last_poll_duration_ms']
+            : null;
+        $lastCycleDeltaSec = array_key_exists('last_cycle_delta_sec', $validated) && $validated['last_cycle_delta_sec'] !== null
+            ? (int) $validated['last_cycle_delta_sec']
+            : null;
+
+        if ($lastPollDurationMs !== null && Schema::hasColumn('proxy_nodes', 'last_poll_duration_ms')) {
+            $nodeUpdate['last_poll_duration_ms'] = $lastPollDurationMs;
+        }
+        if ($lastCycleDeltaSec !== null && Schema::hasColumn('proxy_nodes', 'last_cycle_delta_sec')) {
+            $nodeUpdate['last_cycle_delta_sec'] = $lastCycleDeltaSec;
+        }
+
+        $node->forceFill($nodeUpdate);
 
         $recovered = $this->alertSuppression->markRecoveredIfOffline($node);
+        $this->alertSuppression->recordSlowPollCycleWarning($node, $lastPollDurationMs, $lastCycleDeltaSec);
         $reconciled = $this->pollerGroupSync->reconcileNativePollerGroups($node);
         if ($reconciled['synced'] > 0 || $reconciled['detached'] > 0) {
             $node->refresh();

@@ -24,10 +24,11 @@ services:
       LIBRENMS_PROXY_SIGNING_SECRET: ${LIBRENMS_PROXY_SIGNING_SECRET:?Set LIBRENMS_PROXY_SIGNING_SECRET}
       LIBRENMS_PROXY_DB: /var/lib/librenms-proxy/buffer.db
       LIBRENMS_PROXY_AUTO_UPDATE: ${LIBRENMS_PROXY_AUTO_UPDATE:-true}
+      LIBRENMS_PROXY_POLL_WORKERS: ${LIBRENMS_PROXY_POLL_WORKERS:-4}
+      LIBRENMS_PROXY_DEVICE_TIMEOUT_SEC: ${LIBRENMS_PROXY_DEVICE_TIMEOUT_SEC:-45}
     command:
       - --retention-days=${LIBRENMS_PROXY_RETENTION_DAYS:-14}
       - --max-disk-mb=${LIBRENMS_PROXY_MAX_DISK_MB:-1024}
-      - --workers=${LIBRENMS_PROXY_WORKERS:-0}
     volumes:
       - proxy_buffer:/var/lib/librenms-proxy
     deploy:

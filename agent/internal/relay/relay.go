@@ -224,6 +224,24 @@ func (e *Executor) Execute(ctx context.Context, job DiscoveryJob) DiscoveryResul
 		SNMPVersion: job.SNMPVersion,
 		Credentials: job.Credentials,
 	}
+
+	// Fast-fail SNMP reachability probe (2s timeout, 1 retry => <= 4s) so ACL-blocked
+	// or unreachable targets fail quickly instead of burning 20s per discovery job.
+	probeClient := poller.BuildSNMPProbeClient(dev, 2*time.Second)
+	probeClient.Context = ctx
+	if err := probeClient.Connect(); err != nil {
+		res.Status = "failed"
+		res.Error = fmt.Sprintf("snmp connect failed: %v", err)
+		return res
+	}
+	sysPkt, err := probeClient.Get([]string{oidSysDescr, oidSysObjectID, oidSysName})
+	_ = probeClient.Conn.Close()
+	if err != nil || sysPkt == nil {
+		res.Status = "failed"
+		res.Error = fmt.Sprintf("snmp system probe failed: %v", err)
+		return res
+	}
+
 	client := poller.BuildSNMPClient(dev, timeout)
 	client.Context = ctx
 
@@ -233,14 +251,6 @@ func (e *Executor) Execute(ctx context.Context, job DiscoveryJob) DiscoveryResul
 		return res
 	}
 	defer client.Conn.Close()
-
-	// 1. System & Inventory
-	sysPkt, err := client.Get([]string{oidSysDescr, oidSysObjectID, oidSysName})
-	if err != nil || sysPkt == nil {
-		res.Status = "failed"
-		res.Error = fmt.Sprintf("snmp system probe failed: %v", err)
-		return res
-	}
 
 	for _, v := range sysPkt.Variables {
 		switch normalizeOID(v.Name) {

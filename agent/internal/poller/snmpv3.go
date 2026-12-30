@@ -8,7 +8,20 @@ import (
 )
 
 // BuildSNMPClient configures a GoSNMP client for either SNMPv2c or SNMPv3 (noAuthNoPriv / authNoPriv / authPriv).
+// Uses MaxRepetitions=10 and Retries=2 so busy core routers (e.g. MikroTik CCR2116) tolerate an occasional late UDP packet.
 func BuildSNMPClient(dev DeviceTarget, timeout time.Duration) *gosnmp.GoSNMP {
+	return buildSNMPClient(dev, timeout, 2, 10)
+}
+
+// BuildSNMPProbeClient configures a lightweight fast-fail SNMP reachability probe client (default 2s timeout, 1 retry => <= 4s).
+func BuildSNMPProbeClient(dev DeviceTarget, timeout time.Duration) *gosnmp.GoSNMP {
+	if timeout <= 0 {
+		timeout = 2 * time.Second
+	}
+	return buildSNMPClient(dev, timeout, 1, 10)
+}
+
+func buildSNMPClient(dev DeviceTarget, timeout time.Duration, retries int, maxRepetitions uint32) *gosnmp.GoSNMP {
 	port := dev.SNMPPort
 	if port == 0 {
 		port = 161
@@ -18,10 +31,11 @@ func BuildSNMPClient(dev DeviceTarget, timeout time.Duration) *gosnmp.GoSNMP {
 	}
 
 	client := &gosnmp.GoSNMP{
-		Target:  dev.TargetIP,
-		Port:    port,
-		Timeout: timeout,
-		Retries: 1,
+		Target:         dev.TargetIP,
+		Port:           port,
+		Timeout:        timeout,
+		Retries:        retries,
+		MaxRepetitions: maxRepetitions,
 	}
 
 	if strings.EqualFold(dev.SNMPVersion, "v3") {

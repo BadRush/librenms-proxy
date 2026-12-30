@@ -3,6 +3,7 @@ package poller
 import (
 	"context"
 	"errors"
+	"net"
 	"os/exec"
 	"testing"
 	"time"
@@ -334,5 +335,154 @@ func TestParseSNMPFloatAndSNMPOnlyDownDetection(t *testing.T) {
 	}
 	if sample.SNMPReachable == nil || *sample.SNMPReachable {
 		t.Fatalf("expected sample.SNMPReachable=false, got %+v", sample.SNMPReachable)
+	}
+}
+
+func TestBuildSNMPClientTuningAndProbeClient(t *testing.T) {
+	dev := DeviceTarget{TargetIP: "10.0.0.1", SNMPVersion: "v2c", Credentials: SNMPCreds{Community: "public"}}
+	mainClient := BuildSNMPClient(dev, 3*time.Second)
+	if mainClient.Retries != 2 || mainClient.MaxRepetitions != 10 {
+		t.Fatalf("expected Retries=2 MaxRepetitions=10 on main SNMP client, got retries=%d maxRep=%d",
+			mainClient.Retries, mainClient.MaxRepetitions)
+	}
+
+	probeClient := BuildSNMPProbeClient(dev, 0)
+	if probeClient.Timeout != 2*time.Second || probeClient.Retries != 1 {
+		t.Fatalf("expected Timeout=2s Retries=1 on probe SNMP client, got timeout=%s retries=%d",
+			probeClient.Timeout, probeClient.Retries)
+	}
+}
+
+func TestFastFailSNMPProbeAndParallelWorkerPool(t *testing.T) {
+	// Open 2 local blackhole UDP sockets that silently drop SNMP requests (simulating ACL-blocked routers)
+	blackholes := make([]*net.UDPConn, 2)
+	blackholePorts := make([]uint16, 2)
+	for i := 0; i < 2; i++ {
+		conn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+		if err != nil {
+			t.Fatalf("listen blackhole udp %d: %v", i, err)
+		}
+		defer conn.Close()
+		blackholes[i] = conn
+		blackholePorts[i] = uint16(conn.LocalAddr().(*net.UDPAddr).Port)
+	}
+
+	// Build 25 port targets per device so without fast-fail a dead device would burn 25+ SNMP timeouts
+	manyPorts := make([]PortTarget, 25)
+	for i := 0; i < 25; i++ {
+		manyPorts[i] = PortTarget{PortID: int64(i + 1), IfIndex: i + 1}
+	}
+
+	devices := make([]DeviceTarget, 0, 7)
+	for i := 1; i <= 5; i++ {
+		devices = append(devices, DeviceTarget{
+			DeviceMapID:     int64(i),
+			LogicalHostname: "healthy-core-" + string(rune('0'+i)),
+			TargetIP:        "127.0.0.1",
+			SNMPPort:        161,
+			SNMPVersion:     "v2c",
+			ICMPEnabled:     true,
+			Ports:           manyPorts,
+		})
+	}
+	for i := 0; i < 2; i++ {
+		devices = append(devices, DeviceTarget{
+			DeviceMapID:     int64(10 + i),
+			LogicalHostname: "acl-blocked-" + string(rune('1'+i)),
+			TargetIP:        "127.0.0.1",
+			SNMPPort:        blackholePorts[i],
+			SNMPVersion:     "v2c",
+			ICMPEnabled:     true,
+			Credentials:     SNMPCreds{Community: "wrong-acl"},
+			Ports:           manyPorts,
+			Processors:      []ProcessorTarget{{ProcessorID: 1, Type: "hr", Index: "1", OID: ".1.3.6.1.2.1.25.3.3.1.2.1"}},
+			BGPPeers:        []BGPPeerTarget{{PeerIP: "198.51.100.1"}},
+		})
+	}
+
+	c := NewEdgeCollectorWithWorkers(300*time.Millisecond, 4)
+	c.ProbeTimeout = 150 * time.Millisecond // 150ms * (1 + 1 retry) = ~300ms fast-fail per dead device
+	c.DeviceTimeout = 5 * time.Second
+	c.icmpProbeFn = func(_ context.Context, _ string) (ICMPSample, error) {
+		// All 7 routers are pingable (reproducing the production scenario where ICMP works but SNMP ACL drops packets)
+		return ICMPSample{Status: 1, RTTAvgMs: 1.5, Xmt: 2, Rcv: 2}, nil
+	}
+	c.snmpPollCtxFn = func(ctx context.Context, dev DeviceTarget, sample *DeviceSample) {
+		if dev.DeviceMapID >= 10 {
+			// Exercise the real pollSNMP fast-fail path against the blackhole UDP socket
+			c.pollSNMP(ctx, dev, sample)
+			return
+		}
+		// Simulate 5 healthy routers with 100ms SNMP latency
+		select {
+		case <-time.After(100 * time.Millisecond):
+		case <-ctx.Done():
+			return
+		}
+		sample.System = &SystemSample{UptimeTicks: 99999}
+		sample.Ports = []PortSample{{PortID: 1, IfIndex: 1, InOctets: 1000, OutOctets: 2000}}
+	}
+
+	start := time.Now()
+	payload, err := c.PollAll(context.Background(), Manifest{Tier: "micro", Devices: devices}, 1700000000)
+	elapsed := time.Since(start)
+	if err != nil {
+		t.Fatalf("PollAll failed: %v", err)
+	}
+	if len(payload.Samples) != 7 {
+		t.Fatalf("expected 7 samples, got %d", len(payload.Samples))
+	}
+	if elapsed > 2*time.Second {
+		t.Fatalf("expected 5 healthy + 2 dead devices to complete rapidly via fast-fail + parallel pool (<2s), took %s", elapsed)
+	}
+
+	okSNMP := 0
+	failedSNMP := 0
+	for _, s := range payload.Samples {
+		if s.SNMPReachable != nil && *s.SNMPReachable {
+			okSNMP++
+		} else {
+			failedSNMP++
+		}
+	}
+	if okSNMP != 5 || failedSNMP != 2 {
+		t.Fatalf("expected 5 ok SNMP and 2 fast-failed SNMP samples, got ok=%d failed=%d", okSNMP, failedSNMP)
+	}
+}
+
+func TestPerDeviceDeadlineEnforcedInPollAll(t *testing.T) {
+	c := NewEdgeCollectorWithWorkers(1*time.Second, 2)
+	c.DeviceTimeout = 120 * time.Millisecond
+	c.icmpProbeFn = func(_ context.Context, _ string) (ICMPSample, error) {
+		return ICMPSample{Status: 1, RTTAvgMs: 1.0, Xmt: 2, Rcv: 2}, nil
+	}
+	c.snmpPollCtxFn = func(ctx context.Context, dev DeviceTarget, sample *DeviceSample) {
+		if dev.LogicalHostname == "hung-router" {
+			<-ctx.Done()
+			return
+		}
+		sample.System = &SystemSample{UptimeTicks: 42}
+	}
+
+	start := time.Now()
+	payload, err := c.PollAll(context.Background(), Manifest{
+		Tier: "micro",
+		Devices: []DeviceTarget{
+			{DeviceMapID: 1, LogicalHostname: "hung-router", TargetIP: "10.0.0.1", ICMPEnabled: true},
+			{DeviceMapID: 2, LogicalHostname: "fast-router", TargetIP: "10.0.0.2", ICMPEnabled: true},
+		},
+	}, 1700000000)
+	elapsed := time.Since(start)
+	if err != nil {
+		t.Fatalf("PollAll failed: %v", err)
+	}
+	if elapsed > 600*time.Millisecond {
+		t.Fatalf("expected per-device deadline to abort hung router quickly, took %s", elapsed)
+	}
+	if payload.Samples[0].SNMPReachable == nil || *payload.Samples[0].SNMPReachable {
+		t.Fatalf("expected hung-router to report snmp_reachable=false")
+	}
+	if payload.Samples[1].SNMPReachable == nil || !*payload.Samples[1].SNMPReachable {
+		t.Fatalf("expected fast-router to succeed unaffected")
 	}
 }
